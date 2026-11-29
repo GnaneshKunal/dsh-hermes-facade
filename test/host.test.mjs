@@ -1214,3 +1214,45 @@ test('interactionTimeoutMs 0 parks a clarification too', async t => {
   assert.deepEqual(host.respondClarification({ clarifyId: 'q-1', response: 'A' }), { ok: true })
   assert.deepEqual(await answer, { answers: [{ id: 'q-1', selected: ['A'] }] })
 })
+
+test('a parked card is released with the GUI decision when its turn ends', async () => {
+  const { host, ask } = buildInteractions({ interactionTimeoutMs: 0 })
+  const controller = new AbortController()
+  const outcome = ask({ agent: { id: 's1' }, sessionId: 'stream-1', toolName: 'bash', callId: 'call-1', signal: controller.signal })
+  assert.equal(host.pendingApproval('s1').approval_id, 'call-1')
+  // The facade answers which chat stream asked the card, and releases it when
+  // that stream ends. The released card must apply the GUI's own decision
+  // (the harness's next() answers 'unavailable') instead of never settling.
+  assert.equal(host.askingStream({ sessionId: 's1', id: 'call-1' }), 'stream-1')
+  assert.equal(host.releaseAsks({ streamId: 'stream-1' }), 1)
+  assert.equal(host.pendingApproval('s1'), undefined)
+  assert.equal(await outcome, 'unavailable')
+})
+
+test('a parked question is released with the GUI answer when its turn ends', async () => {
+  const { host, askQuestion } = buildInteractions({ interactionTimeoutMs: 0 })
+  const answer = askQuestion({
+    agent: { id: 's1' },
+    sessionId: 'stream-1',
+    id: 'q-1',
+    questions: [{ id: 'q-1', question: 'Kies A of B', options: [{ label: 'A' }, { label: 'B' }] }],
+  })
+  assert.equal(host.pendingClarification('s1').clarify_id, 'q-1')
+  assert.equal(host.releaseAsks({ streamId: 'stream-2' }), 0, 'another turn must not release this card')
+  assert.equal(host.releaseAsks({ streamId: 'stream-1' }), 1)
+  assert.deepEqual(await answer, { answers: [] }, 'the GUI fill answers an ended turn\'s question')
+})
+
+
+test('a stopped turn releases its own card and names only that turn', async () => {
+  const { host, ask, notices } = buildInteractions({ interactionTimeoutMs: 0 })
+  const controller = new AbortController()
+  const first = ask({ agent: { id: 's1' }, sessionId: 'stream-1', toolName: 'bash', callId: 'call-1', signal: controller.signal })
+  assert.equal(host.askingStream({ sessionId: 's1', id: 'call-1' }), 'stream-1')
+  assert.equal(host.askingStream({ sessionId: 's2', id: 'call-1' }), undefined, 'a card is only found for its own session')
+  controller.abort()
+  assert.equal(await first, 'cancelled')
+  assert.ok(notices.some(notice => notice.kind === 'approval-resolved' && notice.reason === 'cancelled'))
+  assert.equal(host.pendingApproval('s1'), undefined)
+  assert.equal(host.askingStream({ sessionId: 's1', id: 'call-1' }), undefined)
+})

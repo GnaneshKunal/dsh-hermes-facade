@@ -20,6 +20,41 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   phone and a Web GUI on one host no longer stream each other's reasoning, tool
   output and text. `sessions.changed` still reaches every socket.
 
+### Fixed
+
+- **A parked ask is released when the turn that asked it ends.** With
+  `interactionTimeoutMs: 0` nothing withdrew an unanswered card on a timer, so a
+  turn that finished, was stopped, or whose facade stream ended left it in
+  `open_requests` against a turn that no longer ran — the app kept drawing a
+  Needs-you card nobody could answer, and the facade kept holding a question the
+  GUI could no longer decide. Every approval and clarification now records the
+  facade chat stream that asked it; when that stream ends (`resolved`), when its
+  turn is stopped (`interrupted`), or when that turn's `AbortSignal` fires, the
+  card is released with the GUI's own decision. Releasing is scoped by stream, so
+  a queued prompt starting or an idle stop can no longer withdraw the card of the
+  turn that is still running, and a `pending` pump can no longer delete the
+  session's newer turn on its way out.
+- **A finished chat stream no longer counts as a phone.** The facade's client
+  predicate answered `forSession(...) !== undefined`, which stays true for the
+  whole retention window of a stream that already completed, so on a legacy chat
+  the facade kept taking asks (and, with the ask parked, keeping them) after its
+  reader was gone; `publishInteraction` wrote into the same finished stream. Both
+  now consider a chat stream attached only while it is live, and an answered card
+  is not re-sent to a stream that already finished.
+- **`subscribed` scope only subscribes on a session a request chose.** The
+  name-to-subscribe pass read every string param under `session_id` /
+  `sessionId` / `session_key`, so `session.title` with the title `sess-other`
+  subscribed a socket to `sess-other` and re-opened the cross-session leak the
+  scope exists to close. Only a request frame's own params count now (not a
+  JSON-RPC answer's `result`), and a socket keeps a bounded set of named sessions
+  (256, least recently named evicted) instead of an unbounded one fed by client
+  input.
+- **An approval or clarification answered on the wrong turn is refused.** With
+  the ask parked nothing else checks ownership: a card answered through a reply
+  on a different chat stream of the same session is refused `409` when the facade
+  can name the asking stream, instead of being applied to the wrong turn or
+  hanging the turn that asked.
+
 ## [0.3.0] - 2026-11-18
 
 ### Added

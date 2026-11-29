@@ -146,3 +146,22 @@ test('subscribeSession is a no-op in broadcast scope', () => {
   hub.publish('message.delta', { text: 'b' }, 'sess-b')
   assert.equal(socket.sent.length, 1)
 })
+
+test('subscribed scope keeps the newest names and forgets the oldest', () => {
+  const hub = createEventHub({ scope: 'subscribed', maxSubscriptions: 2 })
+  const socket = { sent: [], on() {}, sendJson(frame) { this.sent.push(frame) } }
+  hub.attach(socket)
+  socket.subscribeSession('sess-a')
+  socket.subscribeSession('sess-b')
+  socket.subscribeSession('sess-c')
+  hub.publish('message.delta', { text: 'a' }, 'sess-a')
+  hub.publish('message.delta', { text: 'c' }, 'sess-c')
+  assert.deepEqual(socket.sent.map(frame => frame.params.session_id), ['sess-c'])
+  // Naming a session again makes it the newest, so it survives the next overflow.
+  socket.subscribeSession('sess-c')
+  socket.subscribeSession('sess-d')
+  hub.publish('message.delta', { text: 'c' }, 'sess-c')
+  hub.publish('message.delta', { text: 'b' }, 'sess-b')
+  assert.equal(socket.sent.filter(frame => frame.params.session_id === 'sess-c').length, 2)
+  assert.equal(socket.sent.some(frame => frame.params.session_id === 'sess-b'), false)
+})

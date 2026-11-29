@@ -151,7 +151,12 @@ Two behaviours matter when the app is the only client:
   historical fan-out to every socket (the client filters its own screen);
   `subscribed` sends a socket only the sessions it has named, so a phone and a
   Web GUI on the same host stop streaming each other's reasoning, tools and
-  text. Process-wide frames such as `sessions.changed` always reach everyone.
+  text. A session is named by the `session_id` / `sessionId` / `session_key` of a
+  **request** the socket sends (`session.resume`, `prompt.submit`,
+  `session.events.since`, …) — never by a free-text field that happens to read
+  like one, and never by a JSON-RPC answer the server minted. A socket keeps its
+  256 most recently named sessions. Process-wide frames such as
+  `sessions.changed` always reach everyone.
 
 Both listeners share the password file, the cookie secret and the state directory.
 Expose the second one with `tailscale serve --bg --https=9444 http://127.0.0.1:9121`
