@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { resolveConfig } from '../src/config.mjs'
 import { createFacadeServer } from '../src/server.mjs'
 import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
@@ -35,8 +36,13 @@ async function boot({ hostCwd, convertAudio, replayRetain, turnRetain, eventScop
   }
   const facade = createFacadeServer({ config, host })
   const address = await facade.listen()
+  // This harness hands the gateway its own literal config, so the resolved
+  // eventScope reaches the hub only when it is resolved here. Without this the
+  // `subscribed` tests below were green under the historical broadcast fan-out.
+  // The harness keeps its ephemeral port and its own token: the resolver would
+  // put the default 9121 back and mint a token from the state directory.
   const gateway = createGatewayServer({
-    config,
+    config: { ...resolveConfig(config), gatewayPort: config.gatewayPort, internalToken: config.internalToken },
     facadeUrl: 'http://127.0.0.1:' + address.port,
     facadeAuth: facade.auth,
     host,

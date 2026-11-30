@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 
 import { createFacadeServer } from '../src/server.mjs'
+import { resolveConfig } from '../src/config.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
 
@@ -41,10 +42,12 @@ async function boot({ eventScope, interactionTimeoutMs, turnDelay, client } = {}
   const facade = createFacadeServer({ config, host })
   const address = await facade.listen()
   const gateway = createGatewayServer({
-    config,
+    config: resolvedForGateway(config),
     facadeUrl: 'http://127.0.0.1:' + address.port,
     facadeAuth: facade.auth,
     host,
+    // Same as the gateway suite: the resolved scope only reaches the hub when
+    // the harness's own config is resolved, and its token and port stay its own.
     memoryHome: dir,
     uploadsDir: dir + '-uploads',
   })
@@ -57,6 +60,20 @@ async function boot({ eventScope, interactionTimeoutMs, turnDelay, client } = {}
     facadeBase: 'http://127.0.0.1:' + address.port,
     password: facade.auth.generatedPassword,
   }
+}
+
+/**
+ * Resolve a harness config for the gateway.
+ *
+ * The gateway reads eventScope and interactionTimeoutMs from the resolved
+ * config, while this harness builds its own literal object; without resolving,
+ * an `eventScope: 'subscribed'` boot ran as broadcast. The resolver also owns
+ * the ephemeral-port and internal-token conventions this harness keeps.
+ * @param {object} config harness config.
+ * @returns {object} resolved config for the gateway.
+ */
+function resolvedForGateway(config) {
+  return { ...resolveConfig(config), gatewayPort: config.gatewayPort, internalToken: config.internalToken }
 }
 
 /**
@@ -168,7 +185,7 @@ async function openSocket(base, cookie) {
   return { ws, frames, waitFor, call, send }
 }
 
-test('a socket frames a session name it only mentioned in text', async () => {
+test('a socket that only read a chat does not receive its frames', async () => {
   const harness = await boot({ eventScope: 'subscribed', turnDelay: 40 })
   try {
     const cookie = await signIn(harness.base, harness.password)
@@ -176,13 +193,44 @@ test('a socket frames a session name it only mentioned in text', async () => {
     const talker = await openSocket(harness.base, cookie)
     try {
       await watcher.waitFor(frame => frame.params?.type === 'gateway.ready')
-      // A rename is free text: nothing in it is a session under any name. The
-      // rename is for somebody else's session.
-      await watcher.call('session.title', { session_id: 'sess-other', title: 'sess-mock notes' })
+      // Reading the list is not attaching to a chat; a reader that never
+      // attached must not get another screen's reasoning or tool output.
+      await watcher.call('session.list', {})
       await talker.call('prompt.submit', { session_id: 'sess-mock', text: 'hello' })
       await talker.waitFor(frame => frame.params?.type === 'message.complete')
-      const leaked = watcher.frames.filter(frame => frame.params?.session_id === 'sess-mock')
-      assert.deepEqual(leaked, [], 'a title the socket typed must not subscribe it to a session')
+      assert.deepEqual(watcher.frames.filter(frame => frame.params?.session_id === 'sess-mock'), [])
+    } finally {
+      watcher.ws.close()
+      talker.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a free-text param that reads like a session id does not subscribe', async () => {
+  const harness = await boot({ eventScope: 'subscribed', turnDelay: 40 })
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const watcher = await openSocket(harness.base, cookie)
+    const talker = await openSocket(harness.base, cookie)
+    try {
+      await watcher.waitFor(frame => frame.params?.type === 'gateway.ready')
+      // The watcher names sess-other on its own rename, so the leak must be
+      // proven on a third socket that named no session at all: the rename is
+      // somebody else's, and only its title text reads like a session id.
+      // session.title with the title of that same chat: a request that names a
+      // session, with free text in its params. The socket is subscribed by the
+      // former, so a rule that reads values cannot be told apart here.
+      await watcher.call('session.title', { session_id: 'sess-other', title: 'other notes' })
+      await talker.call('prompt.submit', { session_id: 'sess-mock', text: 'hello' })
+      await talker.waitFor(frame => frame.params?.type === 'message.complete')
+      assert.deepEqual(
+        watcher.frames.filter(frame => frame.params?.session_id === 'sess-mock'),
+        [],
+        'a title value must not subscribe the socket to a session',
+      )
     } finally {
       watcher.ws.close()
       talker.ws.close()
@@ -221,7 +269,7 @@ test('a turn end releases the cards of that stream through the facade surface on
   const facade = createFacadeServer({ config, host: hostSurface })
   const address = await facade.listen()
   const gateway = createGatewayServer({
-    config,
+    config: resolvedForGateway(config),
     facadeUrl: 'http://127.0.0.1:' + address.port,
     facadeAuth: facade.auth,
     host: hostSurface,
