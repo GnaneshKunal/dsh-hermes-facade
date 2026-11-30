@@ -52,7 +52,7 @@ async function packageDirs(root) {
   return dirs
 }
 /** How long a pending interaction waits before it is released to the GUI. */
-const INTERACTION_TIMEOUT_MS = 10 * 60 * 1000
+const DEFAULT_INTERACTION_TIMEOUT_MS = 10 * 60 * 1000
 
 /**
  * The one grant DeepSeek Harness's approval contract accepts
@@ -219,7 +219,25 @@ const PLUGIN_SERVICE_MISSING_CODES = new Set([
  * @param {{info: Function, warn: Function}} [options.logger] logger.
  * @returns {object} host surface consumed by the HTTP layer.
  */
-export function createDshHost({ ctx, logger = console }) {
+export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DEFAULT_INTERACTION_TIMEOUT_MS }) {
+  // 0 (or any non-positive value) means an unanswered ask never expires by
+  // itself: the phone is the owner, the card stays open, and a reattaching
+  // client restores it from session.resume / open_requests. A positive value
+  // keeps the original behaviour, handing an abandoned ask to the GUI.
+  const interactionTimeout = Number.isFinite(interactionTimeoutMs)
+    ? interactionTimeoutMs
+    : DEFAULT_INTERACTION_TIMEOUT_MS
+  /**
+   * Arm the interaction timeout, or leave the ask parked when it is disabled.
+   * @param {Function} onExpire expiry handler.
+   * @returns {object|undefined} timer handle, undefined when disabled.
+   */
+  const armInteractionTimer = onExpire => {
+    if (interactionTimeout <= 0) return undefined
+    const timer = setTimeout(onExpire, interactionTimeout)
+    if (typeof timer.unref === 'function') timer.unref()
+    return timer
+  }
   let costWarningLogged = false
   const gateway = ctx.typertGateway
   const connection = ctx.connection
@@ -399,23 +417,35 @@ export function createDshHost({ ctx, logger = console }) {
         notify({ kind: 'approval-resolved', sessionId, approvalId, reason })
         return true
       }
-      const timer = setTimeout(() => {
+      const timer = armInteractionTimer(() => {
         // An unanswered ask expires: retract the card first, then hand the
         // question to the GUI, which is where an abandoned prompt belongs.
         if (!withdraw('timeout')) return
         resolve(next())
-      }, INTERACTION_TIMEOUT_MS)
-      if (typeof timer.unref === 'function') timer.unref()
+      })
       pendingApprovals.set(approvalId, {
         sessionId,
         toolName,
         pending,
+        asker: typeof request?.sessionId === 'string' ? request.sessionId : undefined,
         resolve: outcome => {
           if (settled) return
           settled = true
           clearTimeout(timer)
           pendingApprovals.delete(approvalId)
           resolve(outcome)
+        },
+        /**
+         * Release the card with no answer, as an ended turn must: the GUI
+         * decides the question before anything else can.
+         * @param {string} reason released|cancelled.
+         * @returns {boolean} whether this call released it.
+         */
+        release: reason => {
+          if (settled) return false
+          if (!withdraw(reason)) return false
+          resolve(next())
+          return true
         },
         reject: error => {
           if (settled) return
@@ -465,21 +495,32 @@ export function createDshHost({ ctx, logger = console }) {
         notify({ kind: 'clarify-resolved', sessionId, clarifyId, reason })
         return true
       }
-      const timer = setTimeout(() => {
+      const timer = armInteractionTimer(() => {
         if (!withdraw('timeout')) return
         resolve(next())
-      }, INTERACTION_TIMEOUT_MS)
-      if (typeof timer.unref === 'function') timer.unref()
+      })
       pendingQuestions.set(clarifyId, {
         sessionId,
         ...(typeof first?.id === 'string' && first.id.length > 0 ? { questionId: first.id } : {}),
         pending,
+        asker: typeof request?.sessionId === 'string' ? request.sessionId : undefined,
         resolve: answers => {
           if (settled) return
           settled = true
           clearTimeout(timer)
           pendingQuestions.delete(clarifyId)
           resolve(answers)
+        },
+        /**
+         * Release the question with no answer, as an ended turn must.
+         * @param {string} reason released.
+         * @returns {boolean} whether this call released it.
+         */
+        release: reason => {
+          if (settled) return false
+          if (!withdraw(reason)) return false
+          resolve(next())
+          return true
         },
         reject: error => {
           if (settled) return
@@ -533,6 +574,48 @@ export function createDshHost({ ctx, logger = console }) {
     return undefined
   }
 
+  /**
+   * Release every card a facade chat stream asked.
+   *
+   * Called when that stream ends. With the ask parked (interactionTimeoutMs 0)
+   * nothing else settles it, so a card would otherwise stay addressable after
+   * its turn was over, and the GUI would keep holding a question it can no
+   * longer answer. A released card applies the GUI's own decision (the
+   * waterfall below this plugin), never a made-up one.
+   * @param {object} input input.
+   * @param {string} input.streamId facade chat stream id.
+   * @param {string} [input.reason] released|cancelled.
+   * @returns {number} how many were released.
+   */
+  function releaseAsks({ streamId, reason = 'released' }) {
+    if (typeof streamId !== 'string' || streamId.length === 0) return 0
+    let released = 0
+    for (const entry of [...pendingApprovals.values(), ...pendingQuestions.values()]) {
+      if (entry.asker !== streamId) continue
+      if (entry.release?.(reason) === true) released += 1
+    }
+    return released
+  }
+
+  /**
+   * The facade chat stream that asked an approval or a clarification.
+   *
+   * A phone answers a card through the next turn's chat stream as well as the
+   * one that asked it, and a parked ask has no timer to stop that, so the
+   * caller needs to know which turn owns the card. Undefined means the facade
+   * does not hold that card (answered, withdrawn, or unknown).
+   * @param {object} input input.
+   * @param {string} input.sessionId session id.
+   * @param {string} input.id approval id or clarify id.
+   * @returns {string|undefined} stream id of the asking turn.
+   */
+  function askingStream({ sessionId, id }) {
+    const key = String(id ?? '')
+    const owner = pendingApprovals.get(key) ?? pendingQuestions.get(key)
+    if (owner === undefined || owner.sessionId !== sessionId) return undefined
+    return owner.asker
+  }
+
   return {
     /**
      * Provide the "is a client attached" predicate.
@@ -540,6 +623,20 @@ export function createDshHost({ ctx, logger = console }) {
      * @returns {void}
      */
     setClientPredicate(predicate) { hasStreamClient = predicate },
+
+    /**
+     * Answer which turn asked a pending card (see `askingStream` above).
+     * @param {object} input input.
+     * @returns {string|undefined} stream id of the asking turn.
+     */
+    askingStream,
+
+    /**
+     * Release every card a facade chat stream asked (see `releaseAsks` above).
+     * @param {object} input input.
+     * @returns {number} how many were released.
+     */
+    releaseAsks,
 
     /**
      * Subscribe to interaction notices.

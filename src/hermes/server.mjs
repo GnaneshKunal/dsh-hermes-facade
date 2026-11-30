@@ -219,10 +219,12 @@ async function readJson(req, maxBytes = MAX_BODY_BYTES) {
  *   reattach that outgrows the ring is exercisable without streaming thousands
  *   of frames; a constrained deployment can shrink it for the same reason.
  * @param {number} [options.turnRetain] most events one active turn may pin.
+ * @param {number} [options.maxSubscriptions] sessions one socket may name in
+ *   `subscribed` scope; the hub's own default when omitted.
  * @param {object} [options.logger] logger.
  * @returns {object} gateway.
  */
-export function createGatewayServer({ config, facadeUrl, facadeAuth, host, convertAudio = convertToWav, memoryHome: memoryHomeOverride, uploadsDir, logger = console, replayRetain, turnRetain }) {
+export function createGatewayServer({ config, facadeUrl, facadeAuth, host, convertAudio = convertToWav, memoryHome: memoryHomeOverride, uploadsDir, logger = console, replayRetain, turnRetain, maxSubscriptions }) {
   /** Absolute uploads root shared by image-upload and file.attach. */
   const uploads = uploadsDir ?? join(homedir(), '.hermes-uploads')
   const installId = ensureInstallId(config.dir)
@@ -233,6 +235,10 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     epochOf: () => replayEpoch,
     ...(Number.isSafeInteger(replayRetain) && replayRetain > 0 ? { retain: replayRetain } : {}),
     ...(Number.isSafeInteger(turnRetain) && turnRetain > 0 ? { turnRetain } : {}),
+    ...(Number.isSafeInteger(maxSubscriptions) && maxSubscriptions > 0 ? { maxSubscriptions } : {}),
+    // `subscribed` (config eventScope) stops one client from receiving another
+    // client's sessions; `broadcast` is the historical fan-out to every socket.
+    ...(config.eventScope === 'subscribed' ? { scope: 'subscribed' } : {}),
   })
   const connections = new Set()
 
@@ -313,14 +319,23 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         method,
         params,
         sessionId: options.sessionId,
+        // The turn that asked. A parked ask (no timer) is released when that
+        // stream ends, or it would outlive the turn it belongs to.
+        streamId: typeof options.streamId === 'string' && options.streamId.length > 0 ? options.streamId : undefined,
         keys: [id],
         settled: false,
         resolve: release,
       }
-      entry.timer = setTimeout(() => {
-        if (settle(entry, null)) emitCancel(entry, 'timeout')
-      }, timeoutMs)
-      entry.timer.unref?.()
+      // A non-positive timeout parks the ask until the client answers it: the
+      // session stays in "Needs you" and a reattaching screen restores the card
+      // from open_requests. Settling it instead would hand the question to a
+      // GUI the phone-only user never sees.
+      entry.timer = timeoutMs > 0
+        ? setTimeout(() => {
+          if (settle(entry, null)) emitCancel(entry, 'timeout')
+        }, timeoutMs)
+        : undefined
+      entry.timer?.unref?.()
       pending.set(id, entry)
       open.set(id, entry)
       // The client answers an approval or a clarification by the id in its
@@ -375,6 +390,36 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     }
 
     /**
+     * Withdraw every request one turn asked.
+     *
+     * Called when a facade chat stream ends. A turn owns the cards it raised:
+     * once it settles nothing can answer them, and with the ask parked there is
+     * no timer to clean up afterwards, so the card would sit in open_requests
+     * against a turn that no longer runs. Requests raised outside a turn carry
+     * no stream id and are left alone.
+     *
+     * @param {string} streamId facade chat stream id.
+     * @param {string} [reason] released|interrupted.
+     * @returns {number} how many were still open.
+     */
+    function endStream(streamId, reason = 'released') {
+      if (typeof streamId !== 'string' || streamId.length === 0) return 0
+      const mine = [...open.values()].filter(entry => entry.streamId === streamId)
+      if (mine.length === 0) return 0
+      // Ask the facade to release the cards first: a released card applies the
+      // GUI's own decision and answers the host request, so the entry settles
+      // through that answer instead of returning null.
+      for (const entry of mine) host?.releaseAsks?.({ streamId, reason })
+      let count = 0
+      for (const entry of mine) {
+        if (!settle(entry, null)) continue
+        emitCancel(entry, reason)
+        count += 1
+      }
+      return count
+    }
+
+    /**
      * The session's unanswered requests, in the host's open_requests shape.
      * @param {string} sessionId session id.
      * @returns {object[]} rows.
@@ -385,11 +430,14 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         .map(entry => ({ id: entry.id, method: entry.method, params: entry.params }))
     }
 
-    return { call, resolve, cancelSession, openFor, pending, open }
+    return { call, resolve, cancelSession, endStream, openFor, pending, open }
   }
 
   const requests = createRequestManager()
   requests.call.cancelSession = (sessionId, reason) => requests.cancelSession(sessionId, reason)
+  // The runner tells the manager when a turn's stream ends, by stream, so a
+  // parked card cannot outlive the turn that asked for it.
+  requests.call.endStream = (streamId, reason) => requests.endStream(streamId, reason)
 
   const sessions = createSessionRegistry({ backend, dir: config.dir, logger })
 
@@ -466,6 +514,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     resolveBackendSession: id => sessions.resolve(id),
     onSettled: id => bumpRevision(id),
     logger,
+    ...(Number.isFinite(config.interactionTimeoutMs) ? { interactionTimeoutMs: config.interactionTimeoutMs } : {}),
   })
   const methods = createMethods({ backend, hub, runner, requests, sessions, uploadsDir: uploads, host, bumpRevision, logger })
 
@@ -1655,6 +1704,19 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       serverRequests.add(connection)
     }
     if (frame.id === undefined) return
+    // Name-to-subscribe: in `subscribed` event scope a socket only receives the
+    // sessions it has addressed. Done before dispatch so the frames a prompt
+    // emits immediately are not lost to the subscription race, and here rather
+    // than earlier because only the params of a request count: a free-text
+    // param (a title, a prompt) that happens to read like a session id is not a
+    // request to see that session, and a JSON-RPC answer's result is the reply
+    // to somebody else's request, not a name the socket chose.
+    if (typeof frame.params === 'object' && frame.params !== null) {
+      for (const key of ['session_id', 'sessionId', 'session_key']) {
+        const named = frame.params[key]
+        if (typeof named === 'string' && named.length > 0) connection.subscribeSession?.(named)
+      }
+    }
     try {
       const result = await methods.dispatch(frame.method, frame.params ?? {})
       connection.sendJson({ jsonrpc: '2.0', id: frame.id, result })

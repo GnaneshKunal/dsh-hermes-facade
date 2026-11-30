@@ -15,7 +15,7 @@ import { TERMINAL_BACKEND } from './protocol.mjs'
 import { usageOf } from './shapes.mjs'
 
 /** How long an approval or question may stay unanswered. */
-const REQUEST_TTL_MS = 10 * 60 * 1000
+const DEFAULT_REQUEST_TTL_MS = 10 * 60 * 1000
 
 /**
  * Parse an SSE data payload.
@@ -83,6 +83,7 @@ async function infoPayload(backend, sessionId) {
  * @param {Function} options.requestClient reverse-request sender.
  * @param {object} [options.logger] logger.
  * @param {() => number} [options.now] epoch seconds.
+ * @param {number} [options.interactionTimeoutMs] ask lifetime; 0 parks the ask.
  * @returns {object} runner.
  */
 export function createTurnRunner({
@@ -93,8 +94,18 @@ export function createTurnRunner({
   onSettled,
   logger = console,
   now = () => Math.floor(Date.now() / 1000),
+  // How long an unanswered approval/clarify stays addressable. 0 parks it until
+  // the client answers, which is what makes "Needs you" survive a closed app;
+  // the host's own interaction timeout is configured from the same value.
+  interactionTimeoutMs = DEFAULT_REQUEST_TTL_MS,
 }) {
-  /** @type {Map<string, {streamId: string, controller: AbortController, startedAt: number, info: object}>} */
+  const requestTtlMs = Number.isFinite(interactionTimeoutMs) ? interactionTimeoutMs : DEFAULT_REQUEST_TTL_MS
+  /**
+   * The live turn per session. The stream id is here because an approval or
+   * clarification belongs to the turn that asked it: a parked ask is released
+   * when that stream ends, not when whatever turn runs next happens to end.
+   * @type {Map<string, {streamId: string, controller: AbortController, startedAt: number, info: object}>}
+   */
   const active = new Map()
   /** Prompts submitted while the session already had a turn, oldest first. */
   const queued = new Map()
@@ -194,12 +205,21 @@ export function createTurnRunner({
    * @param {string} sessionId session id.
    * @param {string} streamId facade stream id.
    * @param {AbortController} controller abort handle.
+   * @param {object} [info] session info republished on the turn boundary.
    * @returns {Promise<void>} resolves when the turn ends.
    */
   async function pump(sessionId, streamId, controller, info = { session_id: sessionId }) {
     const toolNames = new Map()
     let text = ''
     let finished = false
+    /**
+     * The running turn this pump owns, if it has started its own stream.
+     * @returns {object|undefined} entry.
+     */
+    const entry = () => {
+      const live = active.get(sessionId)
+      return live?.streamId === streamId ? live : undefined
+    }
     try {
       for await (const frame of backend.stream('/api/chat/stream', {
         query: { stream_id: streamId },
@@ -244,10 +264,10 @@ export function createTurnRunner({
           if (Object.keys(usage).length > 0) hub.publish('session.usage', { usage }, sessionId)
         } else if (frame.event === 'approval') {
           if (data.pending === null || data.pending === undefined) requestClient.cancelSession?.(sessionId, 'resolved')
-          else await handleApproval(sessionId, data.pending)
+          else await handleApproval(sessionId, data.pending, entry())
         } else if (frame.event === 'clarify') {
           if (data.pending === null || data.pending === undefined) requestClient.cancelSession?.(sessionId, 'resolved')
-          else await handleClarify(sessionId, data.pending)
+          else await handleClarify(sessionId, data.pending, entry())
         } else if (frame.event === 'done') {
           finished = true
           // The contract's literal is "complete"; the client renders anything
@@ -287,7 +307,9 @@ export function createTurnRunner({
         finished = true
       }
     } finally {
-      active.delete(sessionId)
+      // Only the pump that owns the live turn may clear it: a pump for a stream
+      // the session already moved past must not delete the newer turn below it.
+      if (active.get(sessionId)?.streamId === streamId) active.delete(sessionId)
       // The turn is over, so its rows are durable history now: releasing the pin
       // returns the ring to its quiet size before a queued prompt pins its own.
       hub.endTurn?.(sessionId)
@@ -300,7 +322,11 @@ export function createTurnRunner({
       // One turn changes the transcript, so a write-fence revision read before
       // it must no longer match.
       onSettled?.(sessionId)
-      requestClient.cancelSession?.(sessionId, 'resolved')
+      // Every card this stream asked is over with it. With the ask parked
+      // (interactionTimeoutMs 0) nothing else settles it: it would stay in
+      // open_requests against a turn that no longer runs, and the facade would
+      // keep handing the GUI a question it can no longer answer.
+      requestClient.endStream?.(streamId, 'resolved')
       if (!finished) {
         hub.publish('session.info', { ...info, running: false }, sessionId)
       }
@@ -322,9 +348,10 @@ export function createTurnRunner({
    * Send an approval card as a reverse request and apply the client's choice.
    * @param {string} sessionId session id.
    * @param {object|undefined|null} pending facade pending payload.
+   * @param {object} [turn] the running turn that owns this card, if started.
    * @returns {Promise<void>} resolves once answered or withdrawn.
    */
-  async function handleApproval(sessionId, pending) {
+  async function handleApproval(sessionId, pending, turn) {
     if (pending === undefined || pending === null) return
     const requestId = String(pending.approval_id ?? '')
     if (requestId.length === 0) return
@@ -340,7 +367,7 @@ export function createTurnRunner({
       allow_permanent: true,
       allow_session: true,
       smart_denied: false,
-    }, { sessionId, timeoutMs: REQUEST_TTL_MS })
+    }, { sessionId, timeoutMs: requestTtlMs, streamId: turn?.streamId })
     if (result === null || result === undefined) return
     const choice = String(result.choice ?? 'deny')
     try {
@@ -348,7 +375,8 @@ export function createTurnRunner({
         body: { approval_id: requestId, choice, session_id: sessionId },
       })
       if (answer.status !== 200 || answer.json?.ok !== true) {
-        logger.warn?.('hermes-gateway: approval answer refused: HTTP ' + answer.status)
+        logger.warn?.('hermes-gateway: approval answer refused: HTTP ' + answer.status
+          + (typeof answer.json?.error === 'string' ? ' ' + answer.json.error : ''))
       }
     } catch (error) {
       logger.warn?.('hermes-gateway: approval answer failed: ' + String(error?.message ?? error))
@@ -359,9 +387,10 @@ export function createTurnRunner({
    * Send a clarification as a reverse request and apply the answer.
    * @param {string} sessionId session id.
    * @param {object|undefined|null} pending facade pending payload.
+   * @param {object} [turn] the running turn that owns this card, if started.
    * @returns {Promise<void>} resolves once answered or withdrawn.
    */
-  async function handleClarify(sessionId, pending) {
+  async function handleClarify(sessionId, pending, turn) {
     if (pending === undefined || pending === null) return
     const requestId = String(pending.clarify_id ?? '')
     if (requestId.length === 0) return
@@ -373,13 +402,17 @@ export function createTurnRunner({
       question,
       ...(choices.length > 0 ? { choices } : {}),
       ...(pending.multi_select === true ? { multi_select: true } : {}),
-    }, { sessionId, timeoutMs: REQUEST_TTL_MS })
+    }, { sessionId, timeoutMs: requestTtlMs, streamId: turn?.streamId })
     if (result === null || result === undefined) return
     const response = String(result.answer ?? result.value ?? '')
     try {
-      await backend.call('POST', '/api/clarify/respond', {
+      const answer = await backend.call('POST', '/api/clarify/respond', {
         body: { clarify_id: requestId, response, session_id: sessionId },
       })
+      if (answer.status !== 200 || answer.json?.ok !== true) {
+        logger.warn?.('hermes-gateway: clarify answer refused: HTTP ' + answer.status
+          + (typeof answer.json?.error === 'string' ? ' ' + answer.json.error : ''))
+      }
     } catch (error) {
       logger.warn?.('hermes-gateway: clar answer failed: ' + String(error?.message ?? error))
     }
@@ -393,12 +426,14 @@ export function createTurnRunner({
   async function interrupt(sessionId) {
     // A stop withdraws prompts queued behind the running turn, as the host does.
     queued.delete(sessionId)
-    // Withdraw the cards before the abort: the pump may be parked inside an
-    // awaited reverse request, so aborting the stream alone would never reach
-    // its finally and the card would sit until the request's own TTL.
-    requestClient.cancelSession?.(sessionId, 'interrupted')
     const entry = active.get(sessionId)
     if (entry === undefined) return { status: 'not_interrupted', interrupted: false }
+    // Withdraw the cards before the abort: the pump may be parked inside an
+    // awaited reverse request, so aborting the stream alone would never reach
+    // its finally and the card would sit until the request's own TTL. Only
+    // this stream's cards go: a stop that arrives while the session is idle
+    // must not withdraw cards it does not own.
+    requestClient.endStream?.(entry.streamId, 'interrupted')
     entry.controller.abort()
     try {
       await backend.call('GET', '/api/chat/cancel', { query: { stream_id: entry.streamId } })
