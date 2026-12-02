@@ -1,0 +1,31 @@
+{
+  "name": "dsh-facade-host",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Shared DeepSeek Harness adapter for dsh facade plugins: in-process typertGateway sessions, prompts, follow streams, approvals and questions, plus password auth, SSE and request-log helpers.",
+  "keywords": ["deepseek", "harness", "dsh", "facade", "sse"],
+  "license": "MIT",
+  "author": "Gnanesh Kunal",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GnaneshKunal/dsh-hermes-facade.git",
+    "directory": "packages/host"
+  },
+  "publishConfig": { "access": "public" },
+  "engines": { "node": ">=22.6" },
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./host": "./src/host.mjs",
+    "./auth": "./src/auth.mjs",
+    "./sse": "./src/sse.mjs",
+    "./log": "./src/log.mjs",
+    "./secrets": "./src/secrets.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "src", "docs", "README.md", "LICENSE"],
+  "scripts": {
+    "check": "for f in index.js src/*.mjs test/*.mjs; do node --check \"$f\" || exit 1; done",
+    "test": "node --test test/*.test.mjs"
+  }
+}

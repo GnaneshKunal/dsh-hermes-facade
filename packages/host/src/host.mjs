@@ -6,7 +6,7 @@
  * ctx.typertGateway, and answer approvals/questions by participating in the
  * host's cordis waterfalls.
  *
- * @module dsh-hermes-facade/src/host
+ * @module dsh-facade-host/src/host
  */
 
 import { randomUUID } from 'node:crypto'
@@ -217,14 +217,15 @@ const PLUGIN_SERVICE_MISSING_CODES = new Set([
  * @param {object} options options.
  * @param {object} options.ctx cordis host context.
  * @param {{info: Function, warn: Function}} [options.logger] logger.
+ * @param {string} [options.name] log and error prefix; each facade passes its own.
  * @returns {object} host surface consumed by the HTTP layer.
  */
-export function createDshHost({ ctx, logger = console }) {
+export function createDshHost({ ctx, logger = console, name = 'hermes-facade' }) {
   let costWarningLogged = false
   const gateway = ctx.typertGateway
   const connection = ctx.connection
   if (gateway === undefined || connection === undefined) {
-    throw new Error('hermes-facade needs the typertGateway and connection host services')
+    throw new Error(name + ' needs the typertGateway and connection host services')
   }
 
   const peer = connection.createPeer({ principal: { kind: 'owner' }, interactions: 'answer' })
@@ -257,7 +258,7 @@ export function createDshHost({ ctx, logger = console }) {
       catalogCacheAt = Date.now()
       return catalogCache
     } catch (error) {
-      logger.warn?.('hermes-facade: modelCatalog failed: ' + String(error?.message ?? error))
+      logger.warn?.(name + ': modelCatalog failed: ' + String(error?.message ?? error))
       return catalogCache ?? {}
     }
   }
@@ -676,7 +677,7 @@ export function createDshHost({ ctx, logger = console }) {
       } catch {
         if (!costWarningLogged) {
           costWarningLogged = true
-          logger.warn?.('hermes-facade: dsh-cost-meter statistics unavailable; Usage is token-only')
+          logger.warn?.(name + ': dsh-cost-meter statistics unavailable; Usage is token-only')
         }
         return null
       }
@@ -1481,7 +1482,7 @@ export function createDshHost({ ctx, logger = console }) {
           // it propagate so the caller answers a real error the phone can retry.
           if (!PLUGIN_SERVICE_MISSING_CODES.has(code)) throw error
           pluginsAvailable = false
-          logger.warn?.('hermes-facade: pluginManager is not mounted: ' + String(error?.message ?? error))
+          logger.warn?.(name + ': pluginManager is not mounted: ' + String(error?.message ?? error))
           return false
         }
       },
@@ -1632,7 +1633,7 @@ export function createDshHost({ ctx, logger = console }) {
         workspaceCacheAt = Date.now()
         return workspaceCache
       } catch (error) {
-        logger.warn?.('hermes-facade: workspace/follow failed: ' + String(error?.message ?? error))
+        logger.warn?.(name + ': workspace/follow failed: ' + String(error?.message ?? error))
         return { workspaces: [], pinnedSessionIds: [], archivedSessionIds: [] }
       } finally {
         controller.abort(new Error('baseline received'))

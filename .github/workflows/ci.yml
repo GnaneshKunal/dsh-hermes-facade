@@ -20,6 +20,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
-      # No dependencies and no lockfile: the plugin is plain ESM.
+      # No third-party dependencies: npm ci only links the workspace packages.
+      - run: npm ci
       - run: npm run check
       - run: npm test

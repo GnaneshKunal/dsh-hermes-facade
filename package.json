@@ -1,0 +1,16 @@
+{
+  "name": "dsh-facades",
+  "private": true,
+  "type": "module",
+  "description": "Facade plugins that let native mobile apps drive a local DeepSeek Harness (dsh).",
+  "license": "MIT",
+  "workspaces": [
+    "packages/host",
+    "packages/hermes"
+  ],
+  "engines": { "node": ">=22.6" },
+  "scripts": {
+    "check": "npm run check --workspaces",
+    "test": "npm test --workspaces"
+  }
+}

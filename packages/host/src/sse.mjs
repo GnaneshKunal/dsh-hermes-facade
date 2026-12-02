@@ -6,7 +6,7 @@
  * sequence: on reconnect the app sends the integer after the LAST colon back
  * as after_seq.
  *
- * @module dsh-hermes-facade/src/sse
+ * @module dsh-facade-host/src/sse
  */
 
 /** Heartbeat cadence in milliseconds. */

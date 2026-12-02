@@ -17,7 +17,7 @@
 import { createFacadeServer } from '../src/server.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
 import { resolveConfig } from '../src/config.mjs'
-import { approvalDecision } from '../src/host.mjs'
+import { approvalDecision } from 'dsh-facade-host/host'
 
 /**
  * Minimal async queue used by the mock follow stream.

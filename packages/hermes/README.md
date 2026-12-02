@@ -90,10 +90,18 @@ and the TLS handshake entirely.
 
 ## From a checkout
 
-    git clone git@github.com:GnaneshKunal/dsh-hermes-facade.git
-    cd dsh-hermes-facade
+This package lives in a monorepo next to the shared host adapter
+(`packages/host`, published as `dsh-facade-host`) and the opencode facade.
+
+    git clone git@github.com:GnaneshKunal/dsh-hermes-facade.git dsh-facades
+    cd dsh-facades
+    npm install                      # links the workspace packages; no third-party deps
     npm run check && npm test
-    dsh plugin --profile web add ~/self/dsh-hermes-facade
+    dsh plugin --profile web add "$PWD/packages/hermes"
+
+`dsh plugin add` takes an absolute path. The linked package resolves
+`dsh-facade-host` through the repo root's `node_modules`, so keep the
+`npm install` step.
 
 ## Develop without restarting dsh
 
@@ -281,7 +289,7 @@ throws: a full disk or an unwritable directory cannot break a request.
 * [docs/07-v2-roadmap.md](docs/07-v2-roadmap.md): parity with the Legacy server first, then the V2-only screens, with effort and acceptance criteria
 * docs/01-webui-api-contract.md: hermes-webui server contract
 * docs/02-hermex-client-wire.md: the client decoder, read from Swift
-* docs/03-dsh-host-integration.md: dsh host API surface
+* ../host/docs/dsh-host-integration.md: dsh host API surface (shared by every facade)
 * docs/04-packaging-exposure.md: packaging, ports, Tailscale, test plan
 
 MIT.

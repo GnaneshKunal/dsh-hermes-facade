@@ -400,7 +400,7 @@ Removing the rule: `tailscale serve --https=9444 off` (never `serve reset`).
 curl -s http://127.0.0.1:9121/api/status
 # {"version":"0.22.5","auth_required":true,"auth_providers":["basic"],"install_id":"…"}
 
-cd ~/self/dsh-hermes-facade && npm run check && npm test
+npm install && npm run check && npm test   # from the repo root
 node scripts/standalone.mjs --port 9199 --gateway-port 9198
 # hermes-facade (standalone, MOCK agent) on http://127.0.0.1:9199
 # hermes-gateway (standalone, MOCK agent) on http://127.0.0.1:9198
