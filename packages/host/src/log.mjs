@@ -12,7 +12,7 @@
  *
  * Logging must never break a request: every failure here is swallowed.
  *
- * @module dsh-hermes-facade/src/log
+ * @module dsh-facade-host/src/log
  */
 
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
@@ -44,7 +44,7 @@ export function clip(value, limit = MAX_FIELD_CHARS) {
  * @param {number} [options.maxBytes] rotation threshold.
  * @returns {object} log facade.
  */
-export function createRequestLog({ dir, logger = console, enabled = false, maxBytes = DEFAULT_MAX_BYTES }) {
+export function createRequestLog({ dir, logger = console, enabled = false, maxBytes = DEFAULT_MAX_BYTES, name = 'hermes-facade' }) {
   const accessPath = join(dir, 'access.log')
   const unknownPath = join(dir, 'unknown-endpoints.log')
   let prepared = false
@@ -104,7 +104,7 @@ export function createRequestLog({ dir, logger = console, enabled = false, maxBy
       const entry = { at: new Date().toISOString(), ...record }
       write(unknownPath, entry)
       try {
-        logger.warn?.('hermes-facade: unknown endpoint ' + String(entry.method ?? '') + ' ' + String(entry.path ?? '') +
+        logger.warn?.(name + ': unknown endpoint ' + String(entry.method ?? '') + ' ' + String(entry.path ?? '') +
           (entry.kind === undefined ? '' : ' (' + String(entry.kind) + ')'))
       } catch { /* a broken logger must not break a request */ }
     },

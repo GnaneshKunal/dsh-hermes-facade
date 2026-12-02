@@ -215,5 +215,5 @@ turn silently. We always answer `{"pending":null}`.
 
 * `docs/01-webui-api-contract.md` — hermes-webui server contract (cross-check)
 * `docs/02-hermex-client-wire.md` — the authoritative client spec, read from Swift
-* `docs/03-dsh-host-integration.md` — DSH host API surface (typert gateway, waterfalls, routes)
+* `../host/docs/dsh-host-integration.md` — DSH host API surface (typert gateway, waterfalls, routes)
 * `docs/04-packaging-exposure.md` — plugin packaging, port strategy, Tailscale, test plan

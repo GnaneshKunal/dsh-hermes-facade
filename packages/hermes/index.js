@@ -9,7 +9,7 @@
  */
 
 import { resolveConfig } from './src/config.mjs'
-import { createDshHost } from './src/host.mjs'
+import { createDshHost } from 'dsh-facade-host/host'
 import { createFacadeServer } from './src/server.mjs'
 import { createGatewayServer } from './src/hermes/server.mjs'
 

@@ -1,12 +1,15 @@
 name: Release
 
-# Pushing a tag is the release: publish to npm, then publish the notes from CHANGELOG.md.
-# One-time setup on npmjs.com: create the package, then add a trusted publisher
-# (GitHub Actions, repository GnaneshKunal/dsh-hermes-facade, workflow release.yml,
-# environment release). No npm token is stored in this repository.
+# Pushing a tag is the release of ONE package: <dir>-v<version>, where <dir> is
+# the folder under packages/ (hermes-v0.4.0, host-v0.1.0, opencode-v0.1.0).
+# It publishes that package to npm, then the notes from
+# packages/<dir>/docs/RELEASE-v<version>.md.
+# One-time setup on npmjs.com, per package: create the package, then add a
+# trusted publisher (GitHub Actions, repository GnaneshKunal/dsh-hermes-facade,
+# workflow release.yml, environment release). No npm token is stored here.
 on:
   push:
-    tags: ['v*']
+    tags: ['*-v*']
 
 permissions:
   contents: write # create the GitHub Release
@@ -27,24 +30,35 @@ jobs:
         run: npm install --global npm@latest
 
       # A tag that disagrees with package.json would publish one version and claim another.
-      - name: Check the tag matches package.json
+      - name: Resolve the package from the tag
+        id: pkg
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          version=$(node -p "require('./package.json').version")
-          if [ "$tag" != "$version" ]; then
-            echo "::error::tag $tag does not match package.json $version"
+          dir="${GITHUB_REF_NAME%%-v*}"
+          tag_version="${GITHUB_REF_NAME#*-v}"
+          if [ ! -f "packages/$dir/package.json" ]; then
+            echo "::error::tag $GITHUB_REF_NAME names no package under packages/"
             exit 1
           fi
+          name=$(node -p "require('./packages/$dir/package.json').name")
+          version=$(node -p "require('./packages/$dir/package.json').version")
+          # A tag that disagrees with package.json would publish one version and claim another.
+          if [ "$tag_version" != "$version" ]; then
+            echo "::error::tag $tag_version does not match packages/$dir/package.json $version"
+            exit 1
+          fi
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - run: npm run check
-      - run: npm test
+      - run: npm ci
+      - run: npm run check --workspace packages/${{ steps.pkg.outputs.dir }}
+      - run: npm test --workspace packages/${{ steps.pkg.outputs.dir }}
 
       # A manual bootstrap publish and this workflow can describe the same version.
       - name: Check whether npm already has this version
         id: published
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          if npm view "dsh-hermes-facade@$version" version >/dev/null 2>&1; then
+          if npm view "${{ steps.pkg.outputs.name }}@${{ steps.pkg.outputs.version }}" version >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
@@ -52,11 +66,15 @@ jobs:
 
       - name: Publish to npm
         if: steps.published.outputs.exists == 'false'
+        working-directory: packages/${{ steps.pkg.outputs.dir }}
         run: npm publish --provenance --access public
 
       - name: Publish the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" --title "v$version" --notes-file "docs/RELEASE-v$version.md" 2>/dev/null             || gh release create "$GITHUB_REF_NAME" --title "v$version" --generate-notes
+          name="${{ steps.pkg.outputs.name }}"
+          version="${{ steps.pkg.outputs.version }}"
+          notes="packages/${{ steps.pkg.outputs.dir }}/docs/RELEASE-v$version.md"
+          gh release create "$GITHUB_REF_NAME" --title "$name v$version" --notes-file "$notes" 2>/dev/null \
+            || gh release create "$GITHUB_REF_NAME" --title "$name v$version" --generate-notes

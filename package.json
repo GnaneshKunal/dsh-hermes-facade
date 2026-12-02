@@ -1,68 +1,16 @@
 {
-  "name": "dsh-hermes-facade",
-  "version": "0.3.0",
+  "name": "dsh-facades",
+  "private": true,
   "type": "module",
-  "description": "Drive a local DeepSeek Harness agent from the Hermex iOS app — a host plugin that makes dsh look like a hermes-webui server (HTTP + SSE) on one port and like a Hermes host (REST + JSON-RPC over WebSocket) on a second: sessions, streaming tokens, thinking, tool cards, approvals, clarifications, images, projects.",
-  "keywords": [
-    "deepseek",
-    "harness",
-    "dsh",
-    "dsh-plugin",
-    "hermes",
-    "hermex",
-    "ios",
-    "mobile",
-    "hermes-webui",
-    "hermes-agent",
-    "json-rpc",
-    "websocket",
-    "sse",
-    "agent",
-    "self-hosted"
-  ],
+  "description": "Facade plugins that let native mobile apps drive a local DeepSeek Harness (dsh).",
   "license": "MIT",
-  "author": "Gnanesh Kunal",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/GnaneshKunal/dsh-hermes-facade.git"
-  },
-  "homepage": "https://github.com/GnaneshKunal/dsh-hermes-facade#readme",
-  "bugs": {
-    "url": "https://github.com/GnaneshKunal/dsh-hermes-facade/issues"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
-  "engines": {
-    "dsh": ">=0.2.1-rc.1",
-    "node": ">=22.6"
-  },
-  "main": "index.js",
-  "exports": {
-    ".": "./index.js",
-    "./cordis.patch.yml": "./cordis.patch.yml",
-    "./standalone": "./scripts/standalone.mjs",
-    "./package.json": "./package.json"
-  },
-  "files": [
-    "index.js",
-    "src",
-    "scripts/standalone.mjs",
-    "cordis.patch.yml",
-    "README.md",
-    "LICENSE",
-    "CHANGELOG.md"
+  "workspaces": [
+    "packages/host",
+    "packages/hermes"
   ],
+  "engines": { "node": ">=22.6" },
   "scripts": {
-    "check": "for f in index.js src/*.mjs src/hermes/*.mjs scripts/*.mjs test/*.mjs; do node --check \"$f\" || exit 1; done",
-    "test": "node --test test/*.test.mjs",
-    "logs": "tail -n 25 \"${DSH_HOME:-$HOME/.dsh}/hermes-facade/unknown-endpoints.log\" 2>/dev/null; echo '--- access (last 25) ---'; tail -n 25 \"${DSH_HOME:-$HOME/.dsh}/hermes-facade/access.log\" 2>/dev/null",
-    "standalone": "node scripts/standalone.mjs"
-  },
-  "dsh": {
-    "manifestVersion": 1,
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    }
+    "check": "npm run check --workspaces",
+    "test": "npm test --workspaces"
   }
 }

@@ -5,13 +5,13 @@
  * storage and replays them on /api/* and on the SSE stream. So the cookie is
  * the entire authentication boundary.
  *
- * @module dsh-hermes-facade/src/auth
+ * @module dsh-facade-host/src/auth
  */
 
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { readOptional } from './config.mjs'
+import { readOptional } from './secrets.mjs'
 
 /** Cookie name the app echoes back. */
 export const COOKIE_NAME = 'hermes_session'
@@ -58,7 +58,7 @@ export function safeEqual(a, b) {
  * @param {number} options.ttlSeconds cookie lifetime.
  * @returns {object} auth surface.
  */
-export function createAuth({ dir, ttlSeconds }) {
+export function createAuth({ dir, ttlSeconds, cookieName = COOKIE_NAME }) {
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const secretPath = join(dir, 'secret')
   const passwordPath = join(dir, 'password.json')
@@ -142,7 +142,7 @@ export function createAuth({ dir, ttlSeconds }) {
     for (const part of header.split(';')) {
       const eq = part.indexOf('=')
       if (eq < 0) continue
-      if (part.slice(0, eq).trim() !== COOKIE_NAME) continue
+      if (part.slice(0, eq).trim() !== cookieName) continue
       return decodeURIComponent(part.slice(eq + 1).trim())
     }
     return undefined
