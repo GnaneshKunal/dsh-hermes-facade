@@ -8,13 +8,13 @@ over Tailscale.
 | Package | npm | Makes dsh look like | For |
 |---|---|---|---|
 | [`packages/hermes`](packages/hermes) | `dsh-hermes-facade` | a hermes-webui server (HTTP + SSE) and a Hermes host (REST + WS JSON-RPC) | the Hermex iOS app |
-| [`packages/opencode`](packages/opencode) | `dsh-opencode-facade` | an opencode server, V1 contract (HTTP + SSE) | opencode mobile clients |
+| `packages/opencode` (in progress) | `dsh-opencode-facade` | an opencode server, V1 contract (HTTP + SSE) | opencode mobile clients |
 | [`packages/host`](packages/host) | `dsh-facade-host` | — | the shared dsh side: sessions, prompts, follow streams, approvals, questions, password auth, SSE and request logs |
 
 Install only the facade for the app you use; each pulls in `dsh-facade-host`.
 
     dsh plugin --profile web add dsh-hermes-facade
-    dsh plugin --profile web add dsh-opencode-facade
+    dsh plugin --profile web add dsh-opencode-facade   # once released
 
 Both can run at once. An approval or question goes to whichever facade has a
 client watching that session, and otherwise falls through to the dsh web GUI.
