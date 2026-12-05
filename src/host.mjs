@@ -52,7 +52,7 @@ async function packageDirs(root) {
   return dirs
 }
 /** How long a pending interaction waits before it is released to the GUI. */
-const INTERACTION_TIMEOUT_MS = 10 * 60 * 1000
+const DEFAULT_INTERACTION_TIMEOUT_MS = 10 * 60 * 1000
 
 /**
  * The one grant DeepSeek Harness's approval contract accepts
@@ -219,7 +219,25 @@ const PLUGIN_SERVICE_MISSING_CODES = new Set([
  * @param {{info: Function, warn: Function}} [options.logger] logger.
  * @returns {object} host surface consumed by the HTTP layer.
  */
-export function createDshHost({ ctx, logger = console }) {
+export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DEFAULT_INTERACTION_TIMEOUT_MS }) {
+  // 0 (or any non-positive value) means an unanswered ask never expires by
+  // itself: the phone is the owner, the card stays open, and a reattaching
+  // client restores it from session.resume / open_requests. A positive value
+  // keeps the original behaviour, handing an abandoned ask to the GUI.
+  const interactionTimeout = Number.isFinite(interactionTimeoutMs)
+    ? interactionTimeoutMs
+    : DEFAULT_INTERACTION_TIMEOUT_MS
+  /**
+   * Arm the interaction timeout, or leave the ask parked when it is disabled.
+   * @param {Function} onExpire expiry handler.
+   * @returns {object|undefined} timer handle, undefined when disabled.
+   */
+  const armInteractionTimer = onExpire => {
+    if (interactionTimeout <= 0) return undefined
+    const timer = setTimeout(onExpire, interactionTimeout)
+    if (typeof timer.unref === 'function') timer.unref()
+    return timer
+  }
   let costWarningLogged = false
   const gateway = ctx.typertGateway
   const connection = ctx.connection
@@ -399,23 +417,35 @@ export function createDshHost({ ctx, logger = console }) {
         notify({ kind: 'approval-resolved', sessionId, approvalId, reason })
         return true
       }
-      const timer = setTimeout(() => {
+      const timer = armInteractionTimer(() => {
         // An unanswered ask expires: retract the card first, then hand the
         // question to the GUI, which is where an abandoned prompt belongs.
         if (!withdraw('timeout')) return
         resolve(next())
-      }, INTERACTION_TIMEOUT_MS)
-      if (typeof timer.unref === 'function') timer.unref()
+      })
       pendingApprovals.set(approvalId, {
         sessionId,
         toolName,
         pending,
+        asker: typeof request?.sessionId === 'string' ? request.sessionId : undefined,
         resolve: outcome => {
           if (settled) return
           settled = true
           clearTimeout(timer)
           pendingApprovals.delete(approvalId)
           resolve(outcome)
+        },
+        /**
+         * Release the card with no answer, as an ended turn must: the GUI
+         * decides the question before anything else can.
+         * @param {string} reason released|cancelled.
+         * @returns {boolean} whether this call released it.
+         */
+        release: reason => {
+          if (settled) return false
+          if (!withdraw(reason)) return false
+          resolve(next())
+          return true
         },
         reject: error => {
           if (settled) return
@@ -465,21 +495,32 @@ export function createDshHost({ ctx, logger = console }) {
         notify({ kind: 'clarify-resolved', sessionId, clarifyId, reason })
         return true
       }
-      const timer = setTimeout(() => {
+      const timer = armInteractionTimer(() => {
         if (!withdraw('timeout')) return
         resolve(next())
-      }, INTERACTION_TIMEOUT_MS)
-      if (typeof timer.unref === 'function') timer.unref()
+      })
       pendingQuestions.set(clarifyId, {
         sessionId,
         ...(typeof first?.id === 'string' && first.id.length > 0 ? { questionId: first.id } : {}),
         pending,
+        asker: typeof request?.sessionId === 'string' ? request.sessionId : undefined,
         resolve: answers => {
           if (settled) return
           settled = true
           clearTimeout(timer)
           pendingQuestions.delete(clarifyId)
           resolve(answers)
+        },
+        /**
+         * Release the question with no answer, as an ended turn must.
+         * @param {string} reason released.
+         * @returns {boolean} whether this call released it.
+         */
+        release: reason => {
+          if (settled) return false
+          if (!withdraw(reason)) return false
+          resolve(next())
+          return true
         },
         reject: error => {
           if (settled) return
@@ -533,6 +574,48 @@ export function createDshHost({ ctx, logger = console }) {
     return undefined
   }
 
+  /**
+   * Release every card a facade chat stream asked.
+   *
+   * Called when that stream ends. With the ask parked (interactionTimeoutMs 0)
+   * nothing else settles it, so a card would otherwise stay addressable after
+   * its turn was over, and the GUI would keep holding a question it can no
+   * longer answer. A released card applies the GUI's own decision (the
+   * waterfall below this plugin), never a made-up one.
+   * @param {object} input input.
+   * @param {string} input.streamId facade chat stream id.
+   * @param {string} [input.reason] released|cancelled.
+   * @returns {number} how many were released.
+   */
+  function releaseAsks({ streamId, reason = 'released' }) {
+    if (typeof streamId !== 'string' || streamId.length === 0) return 0
+    let released = 0
+    for (const entry of [...pendingApprovals.values(), ...pendingQuestions.values()]) {
+      if (entry.asker !== streamId) continue
+      if (entry.release?.(reason) === true) released += 1
+    }
+    return released
+  }
+
+  /**
+   * The facade chat stream that asked an approval or a clarification.
+   *
+   * A phone answers a card through the next turn's chat stream as well as the
+   * one that asked it, and a parked ask has no timer to stop that, so the
+   * caller needs to know which turn owns the card. Undefined means the facade
+   * does not hold that card (answered, withdrawn, or unknown).
+   * @param {object} input input.
+   * @param {string} input.sessionId session id.
+   * @param {string} input.id approval id or clarify id.
+   * @returns {string|undefined} stream id of the asking turn.
+   */
+  function askingStream({ sessionId, id }) {
+    const key = String(id ?? '')
+    const owner = pendingApprovals.get(key) ?? pendingQuestions.get(key)
+    if (owner === undefined || owner.sessionId !== sessionId) return undefined
+    return owner.asker
+  }
+
   return {
     /**
      * Provide the "is a client attached" predicate.
@@ -540,6 +623,20 @@ export function createDshHost({ ctx, logger = console }) {
      * @returns {void}
      */
     setClientPredicate(predicate) { hasStreamClient = predicate },
+
+    /**
+     * Answer which turn asked a pending card (see `askingStream` above).
+     * @param {object} input input.
+     * @returns {string|undefined} stream id of the asking turn.
+     */
+    askingStream,
+
+    /**
+     * Release every card a facade chat stream asked (see `releaseAsks` above).
+     * @param {object} input input.
+     * @returns {number} how many were released.
+     */
+    releaseAsks,
 
     /**
      * Subscribe to interaction notices.
@@ -565,6 +662,109 @@ export function createDshHost({ ctx, logger = console }) {
       // them from the chat list; usage analytics reads them explicitly.
       return (Array.isArray(value?.items) ? value.items : [])
         .filter(item => includeSubagent || item?.origin !== 'subagent')
+    },
+
+    /**
+     * The preset DSH applies to a fresh session.
+     *
+     * This is the effective default from DSH's permission-preset catalog, not
+     * a facade guess: the catalog folds the profile setting and the composed
+     * defaults. An unavailable catalog is advisory, not a reason to refuse a
+     * chat, so the caller gets undefined and falls back to `manual`.
+     * @returns {Promise<string|undefined>} preset.
+     */
+    async defaultPermissionPreset() {
+      try {
+        const value = await invoke('permissionPresets', 'catalog', {})
+        return typeof value?.defaultPreset === 'string' && value.defaultPreset.length > 0
+          ? value.defaultPreset
+          : undefined
+      } catch {
+        return undefined
+      }
+    },
+
+    /**
+     * The permission preset one session currently carries.
+     *
+     * DSH folds the durable `permission/preset` and knob events into the
+     * `permissions` projection, so this is the real state after a restart,
+     * not the last value the phone happened to send.
+     * @param {string} sessionId session id.
+     * @returns {Promise<string|undefined>} preset, undefined when the host has no projection.
+     */
+    async sessionPermissionPreset(sessionId) {
+      try {
+        const value = await invoke('session', 'projections', { request: { sessionId } })
+        const current = value?.values?.permissions?.currentValue
+        return typeof current === 'string' && current.length > 0 ? current : undefined
+      } catch {
+        return undefined
+      }
+    },
+
+    /**
+     * Switch one session to a preset through DSH's own `/permission` command.
+     *
+     * The command's `agentId` lookup is what makes a cold session usable:
+     * the gateway resumes the agent before the handler runs, whereas the
+     * `permissionPresets/set` Remote refuses a persisted-only session. The
+     * command also appends the durable `permission/preset` event, so the
+     * change survives a restart.
+     * @param {string} sessionId session id.
+     * @param {string} preset permission preset.
+     * @returns {Promise<string>} the session's current preset after the switch.
+     */
+    async setSessionPermissionPreset(sessionId, preset) {
+      const execution = await this.executeCommand({ sessionId, line: '/permission ' + preset })
+      if (execution === undefined) throw new Error('the host offers no /permission command')
+      if (execution.result.kind === 'error') {
+        throw new Error(execution.result.text.length > 0 ? execution.result.text : 'permission switch refused')
+      }
+      return (await this.sessionPermissionPreset(sessionId)) ?? preset
+    },
+
+    /**
+     * Set the profile default for future sessions.
+     * @param {string} preset permission preset.
+     * @returns {Promise<void>} resolves once DSH stored the setting.
+     */
+    async setDefaultPermissionPreset(preset) {
+      await invoke('settings', 'mutate', {
+        ns: 'permission',
+        ops: [{ op: 'set', path: ['defaultPreset'], value: preset }],
+      })
+    },
+
+    /**
+     * Apply one Hermex profile mode to the default and the chat that wrote it.
+     *
+     * DSH keeps a default for future sessions and a per-session override for
+     * existing ones. Hermex's screen says "All chats in this Profile", but
+     * resuming every cold session just to rewrite its permission would spawn
+     * an agent per chat; the default covers new chats and the current chat is
+     * switched explicitly. Other open chats keep their own honest mode until
+     * the user changes them.
+     * @param {string} preset permission preset.
+     * @param {string} [sessionId] session to switch now.
+     * @returns {Promise<void>} resolves once the writes are done.
+     */
+    async setProfilePermissionPreset(preset, sessionId) {
+      if (preset === 'auto') {
+        // `auto` is the live Auto review option, not a configured preset: DSH
+        // reserves the name and refuses it in the permission.defaultPreset
+        // settings schema, so a write there lands on the schema default
+        // instead. Switch the open chat and leave the Profile default alone.
+        if (typeof sessionId !== 'string' || sessionId.length === 0) {
+          throw new Error('Auto review applies to one open chat; DSH cannot make it the Profile default')
+        }
+        await this.setSessionPermissionPreset(sessionId, preset)
+        return
+      }
+      if (typeof sessionId === 'string' && sessionId.length > 0) {
+        await this.setSessionPermissionPreset(sessionId, preset)
+      }
+      await this.setDefaultPermissionPreset(preset)
     },
     /**
      * List the user-invocable skills for the newest session. DSH's catalog is
@@ -1536,6 +1736,53 @@ export function createDshHost({ ctx, logger = console }) {
        */
       async updateBundle(name, version, options) {
         return invoke('pluginManager', 'updateBundle', { name, version, options })
+      },
+
+      /**
+       * Install one bundle from a pnpm spec.
+       *
+       * The host owns the install: it resolves the spec, runs pnpm in the
+       * profile, checks the bundle, and restores the profile on failure. A
+       * result with `pendingBuilds` means the package's scripts need explicit
+       * approval; the caller must surface that instead of claiming success.
+       * @param {string} spec pnpm install spec.
+       * @param {object} [options] install options.
+       * @returns {Promise<object>} ChangeResult.
+       */
+      async installBundle(spec, options = {}) {
+        return invoke('pluginManager', 'installBundle', { spec, options })
+      },
+
+      /**
+       * Remove one profile-owned bundle.
+       * @param {string} name package name.
+       * @returns {Promise<object>} ChangeResult.
+       */
+      async removeBundle(name) {
+        return invoke('pluginManager', 'removeBundle', { name })
+      },
+
+      /**
+       * The plugin-market index sources the user configured.
+       * @returns {Promise<Array<object>>} MarketIndexSummary rows.
+       */
+      async marketIndexes() {
+        return invoke('pluginMarket', 'listIndexes', {})
+      },
+
+      /**
+       * One page of a configured plugin index.
+       * @param {string} url configured index URL.
+       * @param {string} text fuzzy text; empty selects every plugin.
+       * @param {number} offset page offset.
+       * @param {number} limit page size (1-100).
+       * @returns {Promise<object>} MarketSearchResult.
+       */
+      async marketSearch(url, text, offset, limit) {
+        return invoke('pluginMarket', 'search', {
+          url,
+          query: { text, sort: { kind: 'index' }, offset, limit },
+        })
       },
     },
 

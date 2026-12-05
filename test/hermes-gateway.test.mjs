@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
+import { resolveConfig } from '../src/config.mjs'
 import { createFacadeServer } from '../src/server.mjs'
 import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
@@ -14,7 +15,7 @@ import { createMockHost } from '../scripts/standalone.mjs'
  * Boot the facade and the gateway on ephemeral ports.
  * @returns {Promise<object>} harness.
  */
-async function boot({ hostCwd, convertAudio, replayRetain, turnRetain } = {}) {
+async function boot({ hostCwd, convertAudio, replayRetain, turnRetain, eventScope, interactionTimeoutMs } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hermes-gateway-'))
   const host = hostCwd === undefined ? createMockHost() : createMockHost({ cwd: hostCwd })
   const config = {
@@ -30,11 +31,18 @@ async function boot({ hostCwd, convertAudio, replayRetain, turnRetain } = {}) {
     internalToken: 'test-internal-token-0123456789abcdef',
     historyWindow: 800,
     historyPage: 200,
+    ...(eventScope === undefined ? {} : { eventScope }),
+    ...(interactionTimeoutMs === undefined ? {} : { interactionTimeoutMs }),
   }
   const facade = createFacadeServer({ config, host })
   const address = await facade.listen()
+  // This harness hands the gateway its own literal config, so the resolved
+  // eventScope reaches the hub only when it is resolved here. Without this the
+  // `subscribed` tests below were green under the historical broadcast fan-out.
+  // The harness keeps its ephemeral port and its own token: the resolver would
+  // put the default 9121 back and mint a token from the state directory.
   const gateway = createGatewayServer({
-    config,
+    config: { ...resolveConfig(config), gatewayPort: config.gatewayPort, internalToken: config.internalToken },
     facadeUrl: 'http://127.0.0.1:' + address.port,
     facadeAuth: facade.auth,
     host,
@@ -876,6 +884,178 @@ test('config.set applies a model and an effort and echoes the host fields', asyn
     } finally {
       socket.ws.close()
     }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('config.set maps the Hermex approval modes onto DSH permission presets', async () => {
+  const harness = await boot()
+  const calls = []
+  harness.host.defaultPermissionPreset = async () => 'workspace-write'
+  harness.host.sessionPermissionPreset = async () => 'workspace-write'
+  harness.host.setSessionPermissionPreset = async (sessionId, preset) => {
+    calls.push(['session', sessionId, preset])
+    return preset
+  }
+  harness.host.setProfilePermissionPreset = async (preset, sessionId) => {
+    calls.push(['profile', preset, sessionId])
+  }
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+
+      // Smart is DSH's Auto review option; the chat that wrote it switches to
+      // `auto` now. DSH cannot store Auto as a Profile default (the reserved
+      // name is refused by the settings schema), so the default is untouched.
+      const smart = await socket.call('config.set', {
+        session_id: 'sess-mock',
+        profile: 'default',
+        key: 'approvals.mode',
+        value: 'smart',
+      })
+      assert.equal(smart.error, undefined, 'approvals.mode must be accepted')
+      assert.deepEqual(smart.result, {
+        ok: true,
+        key: 'approvals.mode',
+        scope: 'profile',
+        value: 'smart',
+        confirm_required: false,
+        deferred: false,
+      })
+      assert.deepEqual(calls, [['profile', 'auto', 'sess-mock']])
+
+      // A mode Hermex has no preset for is refused before the host is asked.
+      const bad = await socket.call('config.set', { session_id: 'sess-mock', key: 'approvals.mode', value: 'paranoid' })
+      assert.equal(bad.error.code, -32602)
+      assert.equal(calls.length, 1, 'an unknown mode must not reach the host')
+
+      // YOLO is the per-chat Full access switch and answers the applied value.
+      const yolo = await socket.call('config.set', { session_id: 'sess-mock', key: 'yolo', value: 'on' })
+      assert.equal(yolo.error, undefined)
+      assert.deepEqual(yolo.result, { ok: true, key: 'yolo', value: '1', scope: 'session' })
+      assert.deepEqual(calls.at(-1), ['session', 'sess-mock', 'danger-full-access'])
+
+      // The Approvals screen restores from session.info, which reads the durable
+      // projection rather than the last value this process sent.
+      const resumed = await socket.call('session.resume', { session_id: 'sess-mock', profile: 'default', omit_messages: true })
+      assert.equal(resumed.result.info.approval_mode, 'manual')
+      assert.equal(resumed.result.info.yolo, false)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('Smart on a draft stays with the chat until its first prompt', async () => {
+  const harness = await boot()
+  const calls = []
+  let defaultPreset = 'danger-full-access'
+  harness.host.defaultPermissionPreset = async () => defaultPreset
+  harness.host.sessionPermissionPreset = async () => defaultPreset
+  harness.host.setSessionPermissionPreset = async (sessionId, preset) => {
+    calls.push(['session', sessionId, preset])
+    return preset
+  }
+  harness.host.setProfilePermissionPreset = async (preset, sessionId) => {
+    calls.push(['profile', preset, sessionId])
+    defaultPreset = preset
+  }
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+
+      const created = await socket.call('session.create', { profile: 'default' })
+      const draftId = created.result.session_id
+      assert.equal(created.result.info.approval_mode, 'off', 'the draft shows the Off profile default')
+
+      // Auto review has no Profile default, so Smart must not write one: doing
+      // that used to reset Off back to the schema default (Manual) silently.
+      const smart = await socket.call('config.set', {
+        session_id: draftId,
+        profile: 'default',
+        key: 'approvals.mode',
+        value: 'smart',
+      })
+      assert.equal(smart.error, undefined)
+      assert.deepEqual(calls, [], 'Smart must not write a Profile default')
+
+      const resumed = await socket.call('session.resume', { session_id: draftId, profile: 'default', omit_messages: true })
+      assert.equal(resumed.result.info.approval_mode, 'smart')
+      assert.equal(resumed.result.info.yolo, false)
+
+      // Switching the draft back to a durable mode clears the pending Smart.
+      const manual = await socket.call('config.set', { session_id: draftId, key: 'approvals.mode', value: 'manual' })
+      assert.equal(manual.error, undefined)
+      assert.deepEqual(calls, [['profile', 'workspace-write', undefined]])
+      const afterManual = await socket.call('session.resume', { session_id: draftId, profile: 'default', omit_messages: true })
+      assert.equal(afterManual.result.info.approval_mode, 'manual')
+
+      // The first prompt is the session's creation: apply Auto to that new
+      // session, not to the draft id the phone still holds.
+      await socket.call('config.set', { session_id: draftId, key: 'approvals.mode', value: 'smart' })
+      calls.length = 0
+      await socket.call('prompt.submit', { session_id: draftId, text: 'hello' })
+      assert.equal(calls.length, 1, 'the promotion applies exactly one preset')
+      assert.equal(calls[0][0], 'session')
+      assert.equal(calls[0][2], 'auto')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('GET /api/dashboard/plugins/catalog serves Hermex Discover from the plugin index', async () => {
+  const harness = await boot()
+  harness.host.plugins = {
+    async marketIndexes() {
+      return [{ url: 'https://index.example/catalog.json' }]
+    },
+    async marketSearch(url, text, offset) {
+      if (offset > 0) return { entries: [], nextOffset: undefined }
+      return {
+        entries: [{
+          name: '@acme/one',
+          title: { en: 'One' },
+          description: { en: 'First plugin' },
+          repository: { url: 'https://github.com/acme/one' },
+          versions: [{ version: '1.2.0', install: { spec: '@acme/one@1.2.0' } }],
+        }],
+        nextOffset: undefined,
+      }
+    },
+  }
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const reply = await api(harness.base, '/api/dashboard/plugins/catalog', { cookie })
+    assert.equal(reply.status, 200)
+    assert.equal(reply.json.entries.length, 1)
+    assert.equal(reply.json.entries[0].name, '@acme/one')
+    assert.equal(reply.json.entries[0].title, 'One')
+    // A registry entry's pin is its version; a Git entry's is its commit.
+    assert.equal(reply.json.entries[0].sha, '1.2.0')
+    assert.equal(reply.json.entries[0].version, '1.2.0')
+    assert.deepEqual(reply.json.removed, [])
+
+    // A broken index is an empty catalogue, not a failed screen: the app keeps
+    // its own + sheet for a repository install.
+    harness.host.plugins.marketIndexes = async () => {
+      throw new Error('index unreachable')
+    }
+    const empty = await api(harness.base, '/api/dashboard/plugins/catalog', { cookie })
+    assert.equal(empty.status, 200)
+    assert.deepEqual(empty.json, { entries: [], removed: [] })
   } finally {
     await harness.gateway.close()
     await harness.facade.close()
@@ -3262,6 +3442,70 @@ test('a screen reattaching mid-turn replays the active turn instead of a hole', 
       socket.ws.close()
     }
   } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('broadcast scope streams one socket the other socket\'s turn', async () => {
+  const harness = await boot()
+  const first = await signIn(harness.base, harness.password)
+  const second = await signIn(harness.base, harness.password)
+  const watcher = await openSocket(harness.base, first)
+  const talker = await openSocket(harness.base, second)
+  try {
+    await talker.call('prompt.submit', { session_id: 'sess-mock', text: 'hello' })
+    await talker.waitFor(frame => frame.params?.type === 'message.complete')
+    const leaked = watcher.frames.filter(frame => frame.params?.session_id === 'sess-mock')
+    // The historical behaviour: every socket sees every session's frames.
+    assert.ok(leaked.length > 0, 'broadcast scope is expected to fan out to all sockets')
+  } finally {
+    watcher.ws.close()
+    talker.ws.close()
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('subscribed scope keeps another socket out of a turn it never named', async () => {
+  const harness = await boot({ eventScope: 'subscribed' })
+  const first = await signIn(harness.base, harness.password)
+  const second = await signIn(harness.base, harness.password)
+  const watcher = await openSocket(harness.base, first)
+  const talker = await openSocket(harness.base, second)
+  try {
+    const submitted = await talker.call('prompt.submit', { session_id: 'sess-mock', text: 'hello' })
+    assert.equal(submitted.result.status, 'streaming')
+    await talker.waitFor(frame => frame.params?.type === 'message.complete')
+
+    const leaked = watcher.frames.filter(frame => frame.params?.session_id === 'sess-mock')
+    assert.deepEqual(leaked, [], 'a socket that never named this session must not receive its frames')
+    // The process-wide list refresh still reaches every socket, so the session
+    // list keeps updating without the per-session stream.
+    assert.ok(watcher.frames.some(frame => frame.params?.type === 'sessions.changed'))
+  } finally {
+    watcher.ws.close()
+    talker.ws.close()
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('subscribed scope still delivers a session the socket resumed', async () => {
+  const harness = await boot({ eventScope: 'subscribed' })
+  const cookie = await signIn(harness.base, harness.password)
+  const watcher = await openSocket(harness.base, cookie)
+  const talker = await openSocket(harness.base, cookie)
+  try {
+    const resumed = await watcher.call('session.resume', { session_id: 'sess-mock' })
+    assert.equal(resumed.result.session_id, 'sess-mock')
+    await talker.call('prompt.submit', { session_id: 'sess-mock', text: 'hello' })
+    await talker.waitFor(frame => frame.params?.type === 'message.complete')
+    // Naming the session is what subscribes it: the same turn is now visible.
+    await watcher.waitFor(frame => frame.params?.session_id === 'sess-mock' && frame.params?.type === 'message.complete')
+  } finally {
+    watcher.ws.close()
+    talker.ws.close()
     await harness.gateway.close()
     await harness.facade.close()
   }

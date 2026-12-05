@@ -31,6 +31,17 @@ const DEFAULT_RETAIN = 5000
 const DEFAULT_TURN_RETAIN = 20000
 
 /**
+ * How many sessions one socket may name in `subscribed` scope.
+ *
+ * Names arrive from client frames, so the per-socket set is bounded: a client
+ * that walks through hundreds of chats must not grow the hub without limit.
+ * A socket past the ceiling keeps its newest names (the ones it is addressing
+ * now); anything older it re-names on its next `session.resume`.
+ * @type {number}
+ */
+const DEFAULT_MAX_SUBSCRIPTIONS = 256
+
+/**
  * The live-session list refresh event.
  *
  * The session list and the Bot inbox re-read session.active_list when this
@@ -88,12 +99,16 @@ export function publishSessionsChanged(hub) {
  * @param {(sessionId: string) => string} [options.epochOf] per-session replay epoch.
  * @param {number} [options.retain] ring size per session while no turn is in flight.
  * @param {number} [options.turnRetain] most events one active turn may pin.
+ * @param {string} [options.scope] broadcast|subscribed session-scoped delivery.
+ * @param {number} [options.maxSubscriptions] sessions one socket may name.
  * @returns {object} hub.
  */
 export function createEventHub({
   epochOf = () => 'epoch-1',
   retain = DEFAULT_RETAIN,
   turnRetain = DEFAULT_TURN_RETAIN,
+  scope = 'broadcast',
+  maxSubscriptions = DEFAULT_MAX_SUBSCRIPTIONS,
 } = {}) {
   const sequences = new Map()
   const pendingSince = new Map()
@@ -135,6 +150,25 @@ export function createEventHub({
   function attach(connection) {
     connections.add(connection)
     connection.on('close', () => connections.delete(connection))
+    // Session-scoped delivery. In `broadcast` scope (the historical behaviour)
+    // every socket receives every session's frames and each screen filters out
+    // the rows it does not own. In `subscribed` scope a socket receives a
+    // session's frames only after it named that session, so two clients on one
+    // host stop seeing each other's reasoning, tool output and text.
+    // The names are client input, so the set is bounded: a socket that walks
+    // through hundreds of chats keeps its newest names (the ones it is
+    // addressing now) and re-names anything older on its next session.resume.
+    const subscriptions = new Set()
+    connection.subscribeSession = sessionId => {
+      if (scope !== 'subscribed' || typeof sessionId !== 'string' || sessionId.length === 0) return
+      // Re-insert a known name so eviction drops the least recently named one.
+      subscriptions.delete(sessionId)
+      subscriptions.add(sessionId)
+      while (subscriptions.size > maxSubscriptions) {
+        subscriptions.delete(subscriptions.values().next().value)
+      }
+    }
+    connection.wantsSession = sessionId => scope !== 'subscribed' || subscriptions.has(sessionId)
 
     // A first replay is answered from the ring only (a real host also parks
     // later frames); the count is small and every frame we keep is answerable.
@@ -163,6 +197,7 @@ export function createEventHub({
     ring.push(eventParams(type, seq, payload, sessionId))
     trim(ring, turnFloors.get(sessionId))
     for (const connection of connections) {
+      if (connection.wantsSession?.(sessionId) === false) continue
       try { connection.sendJson(frame) } catch { connections.delete(connection) }
     }
     return { frame, seq }

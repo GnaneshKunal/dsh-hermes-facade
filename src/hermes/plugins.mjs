@@ -236,6 +236,27 @@ export function updateReplyOf(update, row) {
 }
 
 /**
+ * The reply `plugins.manage` install sends.
+ *
+ * Hermex decodes a successful install as `plugin_name`, `enabled`, the same
+ * change fields a toggle carries, and the environment keys the package still
+ * needs. DSH reports no per-key environment requirements on install, so that
+ * list is empty; the installed row is the authority on the package name.
+ * @param {object|undefined} change `pluginManager/installBundle` ChangeResult.
+ * @param {object|null|undefined} row the row read back after the install.
+ * @param {string} [fallbackName] name to use when the row read failed.
+ * @returns {object} reply.
+ */
+export function installReplyOf(change, row, fallbackName) {
+  return {
+    ...toggleReplyOf(change, row),
+    plugin_name: row?.key ?? change?.bundle ?? String(fallbackName ?? change?.target ?? ''),
+    enabled: change?.enabled === true || row?.status === 'enabled',
+    missing_env: [],
+  }
+}
+
+/**
  * Validate one `plugins.manage` request.
  *
  * Unknown actions and malformed arguments answer 4021, a Profile other than

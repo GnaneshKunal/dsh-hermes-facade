@@ -4,6 +4,7 @@
  * @module dsh-hermes-facade/src/hermes/shapes
  */
 
+import { approvalInfoOf } from './approvals.mjs'
 import { PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
 
 /**
@@ -116,7 +117,7 @@ export function sessionInfoOf(detail, extra = {}) {
     ...(typeof detail?.workspace === 'string' && detail.workspace.length > 0 ? { cwd: detail.workspace } : {}),
     stored_session_id: id,
     session_key: id,
-    yolo: false,
+    ...approvalInfoOf(detail?.permission_preset),
     // Hermex shows the in-chat Files and Git entries only for a local backend.
     terminal_backend: TERMINAL_BACKEND,
     ...(typeof detail?.reasoning_effort === 'string' && detail.reasoning_effort.length > 0

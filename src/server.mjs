@@ -278,7 +278,63 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
   /** @type {Set<Function>} */
   const interactionChannels = new Set()
 
-  host.setClientPredicate(sessionId => registry.forSession(sessionId) !== undefined)
+  /**
+   * When the facade last delivered an interaction notice.
+   *
+   * A chat stream that ended cannot report whether its reader is still there:
+   * the host asks `hasStreamClient` at the moment an ask arrives, so the
+   * predicate below counts a chat stream as attached only while it is live.
+   * The exception is a notice the facade saw arrive at the same instant: the
+   * stream finishes between the host recording the ask and this predicate
+   * running, and dropping that ask would answer it as "unavailable" instead of
+   * showing it.
+   * @type {number}
+   */
+  let lastInteractionSeenAt = 0
+
+  /**
+   * Whether a session has a phone reading it.
+   *
+   * A live monitor stream is the default answer. A chat stream that has just
+   * finished still counts for the session it belongs to and only in the instant
+   * an interaction notice was delivered, because that turn is the one asking.
+   * @param {string} sessionId session id.
+   * @returns {boolean} attached.
+   */
+  function attachedToSession(sessionId) {
+    const stream = registry.forSession(sessionId)
+    if (stream === undefined) return false
+    if (stream.terminal === null) return true
+    return stream.sessionId === sessionId && Date.now() - lastInteractionSeenAt < 50
+  }
+
+  /**
+   * The live (not yet finished) chat stream of a session.
+   * @param {string} sessionId session id.
+   * @returns {object|undefined} stream record.
+   */
+  function liveStream(sessionId) {
+    const stream = registry.forSession(sessionId)
+    return stream?.terminal === null ? stream : undefined
+  }
+
+  /**
+   * The stream that asked an approval or clarification, when the facade still
+   * holds the card and can name its owner.
+   *
+   * A card belongs to the turn that raised it: when a different turn now runs
+   * for the session, the card is from a turn that ended.
+   * @param {string} sessionId session id.
+   * @param {string} id approval id or clarify id.
+   * @returns {string|undefined} stream id of the asking turn.
+   */
+  function askingStreamRef(sessionId, id) {
+    if (typeof host.askingStream !== 'function' || sessionId.length === 0 || id.length === 0) return undefined
+    const streamId = host.askingStream({ sessionId, id })
+    return typeof streamId === 'string' && streamId.length > 0 ? streamId : undefined
+  }
+
+  host.setClientPredicate(sessionId => attachedToSession(sessionId))
 
   /**
    * Mirror one interaction notice into the live chat stream, journal included.
@@ -287,11 +343,19 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
    * the per-session monitor streams, so a resolved prompt must reach both: a
    * clear that only travelled on /api/approval/stream would leave a card up on
    * a phone whose monitor stream is not running.
+   *
+   * The notice's arrival time is also what makes a stream that finished this
+   * very instant count as attached (see `attachedToSession`): the host asks for
+   * that answer while it is still recording the ask.
    * @param {object} notice host interruption notice.
    * @returns {void}
    */
   function publishInteraction(notice) {
-    const stream = registry.forSession(notice.sessionId)
+    lastInteractionSeenAt = Date.now()
+    // forSession answers a stream that has already finished until its retention
+    // window closes; a finished stream has no reader, so only a live one can
+    // carry the notice.
+    const stream = liveStream(notice.sessionId)
     if (stream === undefined) return
     if (notice.kind === 'approval' || notice.kind === 'approval-resolved') {
       // Re-read instead of trusting the notice: a resolved event can race a
@@ -1452,6 +1516,14 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
 
       if (method === 'POST' && path === '/api/clarify/respond') {
         const body = await readJson(req)
+        const namedSessionId = String(body.session_id ?? '')
+        // A parked ask has no timer, so nothing else stops a different turn (a
+        // queued prompt, a resume) from answering it.
+        const asker = askingStreamRef(namedSessionId, String(body.clarify_id ?? body.clarifyId ?? ''))
+        if (asker !== undefined && liveStream(namedSessionId)?.streamId !== asker) {
+          sendJson(res, 409, { ok: false, error: 'this turn is no longer running' })
+          return
+        }
         const result = host.respondClarification({
           clarifyId: String(body.clarify_id ?? body.clarifyId ?? ''),
           response: String(body.response ?? ''),
