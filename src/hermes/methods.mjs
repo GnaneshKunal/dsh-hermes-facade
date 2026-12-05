@@ -215,6 +215,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
     // otherwise it shows the profile default it will inherit on promotion.
     const approval = approvalInfoOf(defaults.permission)
     const yolo = typeof draft.yolo === 'boolean' ? draft.yolo : approval.yolo
+    // Smart is Auto review, which DSH only offers per session: a draft keeps
+    // the choice until the first prompt switches the new session to `auto`.
+    const approvalMode = yolo ? 'off' : draft.approvalMode === 'smart' ? 'smart' : approval.approval_mode
     return {
       session_id: draft.id,
       running: false,
@@ -226,7 +229,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       ...(typeof provider === 'string' && provider.length > 0 ? { provider } : {}),
       ...(typeof effort === 'string' && effort.length > 0 ? { reasoning_effort: effort } : {}),
       yolo,
-      approval_mode: yolo ? 'off' : approval.approval_mode,
+      approval_mode: approvalMode,
       terminal_backend: TERMINAL_BACKEND,
     }
   }
@@ -478,7 +481,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (text.trim().length === 0 && images.length === 0) throw rpcError(-32602, 'text required')
         // The first prompt is when a draft becomes a real DSH session, in the
         // folder the composer picked (or the host default when it picked none).
-        const draftYolo = sessions.draft(sessionId)?.yolo === true
+        const draft = sessions.draft(sessionId)
+        const draftYolo = draft?.yolo === true
+        const draftSmart = draft?.approvalMode === 'smart' && !draftYolo
         try {
           await sessions.promote(sessionId)
         } catch (error) {
@@ -491,6 +496,14 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
             await host.setSessionPermissionPreset(sessions.resolve(sessionId), 'danger-full-access')
           } catch (error) {
             throw rpcError(-32000, 'YOLO could not be applied: ' + String(error?.message ?? error))
+          }
+        } else if (draftSmart) {
+          // Smart is Auto review, which only exists per session: apply the
+          // draft's remembered choice to the session the prompt just created.
+          try {
+            await host.setSessionPermissionPreset(sessions.resolve(sessionId), 'auto')
+          } catch (error) {
+            throw rpcError(-32000, 'Smart approval could not be applied: ' + String(error?.message ?? error))
           }
         }
         const accepted = await runner.start({ sessionId, text, images })
@@ -687,7 +700,20 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
           // /permission command, which can resume a cold agent first.
           const draft = sessionId.length > 0 ? sessions.draft(sessionId) : undefined
           const isDraft = draft !== undefined && sessions.resolve(sessionId) === sessionId
-          await host.setProfilePermissionPreset(preset, isDraft ? undefined : (sessionId.length > 0 ? sessions.resolve(sessionId) : undefined))
+          if (preset === 'auto') {
+            // Smart is DSH's Auto review: a live, current-session-only option
+            // that can never be a Profile default (the settings schema rejects
+            // the reserved name). Switching it must not rewrite the default,
+            // or a Smart tap would silently drop an Off profile to Manual.
+            if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+            if (isDraft) sessions.update(sessionId, { approvalMode: 'smart', yolo: false })
+            else await host.setProfilePermissionPreset(preset, sessions.resolve(sessionId))
+          } else {
+            // A draft keeps no remembered Smart, and the chosen mode owns the
+            // draft's Full access switch: Manual and Smart are not YOLO, Off is.
+            if (isDraft) sessions.update(sessionId, { approvalMode: undefined, yolo: preset === 'danger-full-access' })
+            await host.setProfilePermissionPreset(preset, isDraft ? undefined : (sessionId.length > 0 ? sessions.resolve(sessionId) : undefined))
+          }
           // New chats read the default from defaultState(); drop the short
           // cache so the next draft info shows the mode just selected.
           defaultsCache = undefined

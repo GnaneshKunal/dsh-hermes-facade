@@ -908,8 +908,9 @@ test('config.set maps the Hermex approval modes onto DSH permission presets', as
     try {
       await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
 
-      // Smart is DSH's Auto review preset; the chat that wrote it is switched
-      // now and the profile default covers chats started later.
+      // Smart is DSH's Auto review option; the chat that wrote it switches to
+      // `auto` now. DSH cannot store Auto as a Profile default (the reserved
+      // name is refused by the settings schema), so the default is untouched.
       const smart = await socket.call('config.set', {
         session_id: 'sess-mock',
         profile: 'default',
@@ -943,6 +944,69 @@ test('config.set maps the Hermex approval modes onto DSH permission presets', as
       const resumed = await socket.call('session.resume', { session_id: 'sess-mock', profile: 'default', omit_messages: true })
       assert.equal(resumed.result.info.approval_mode, 'manual')
       assert.equal(resumed.result.info.yolo, false)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('Smart on a draft stays with the chat until its first prompt', async () => {
+  const harness = await boot()
+  const calls = []
+  let defaultPreset = 'danger-full-access'
+  harness.host.defaultPermissionPreset = async () => defaultPreset
+  harness.host.sessionPermissionPreset = async () => defaultPreset
+  harness.host.setSessionPermissionPreset = async (sessionId, preset) => {
+    calls.push(['session', sessionId, preset])
+    return preset
+  }
+  harness.host.setProfilePermissionPreset = async (preset, sessionId) => {
+    calls.push(['profile', preset, sessionId])
+    defaultPreset = preset
+  }
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+
+      const created = await socket.call('session.create', { profile: 'default' })
+      const draftId = created.result.session_id
+      assert.equal(created.result.info.approval_mode, 'off', 'the draft shows the Off profile default')
+
+      // Auto review has no Profile default, so Smart must not write one: doing
+      // that used to reset Off back to the schema default (Manual) silently.
+      const smart = await socket.call('config.set', {
+        session_id: draftId,
+        profile: 'default',
+        key: 'approvals.mode',
+        value: 'smart',
+      })
+      assert.equal(smart.error, undefined)
+      assert.deepEqual(calls, [], 'Smart must not write a Profile default')
+
+      const resumed = await socket.call('session.resume', { session_id: draftId, profile: 'default', omit_messages: true })
+      assert.equal(resumed.result.info.approval_mode, 'smart')
+      assert.equal(resumed.result.info.yolo, false)
+
+      // Switching the draft back to a durable mode clears the pending Smart.
+      const manual = await socket.call('config.set', { session_id: draftId, key: 'approvals.mode', value: 'manual' })
+      assert.equal(manual.error, undefined)
+      assert.deepEqual(calls, [['profile', 'workspace-write', undefined]])
+      const afterManual = await socket.call('session.resume', { session_id: draftId, profile: 'default', omit_messages: true })
+      assert.equal(afterManual.result.info.approval_mode, 'manual')
+
+      // The first prompt is the session's creation: apply Auto to that new
+      // session, not to the draft id the phone still holds.
+      await socket.call('config.set', { session_id: draftId, key: 'approvals.mode', value: 'smart' })
+      calls.length = 0
+      await socket.call('prompt.submit', { session_id: draftId, text: 'hello' })
+      assert.equal(calls.length, 1, 'the promotion applies exactly one preset')
+      assert.equal(calls[0][0], 'session')
+      assert.equal(calls[0][2], 'auto')
     } finally {
       socket.ws.close()
     }

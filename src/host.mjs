@@ -750,6 +750,17 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
      * @returns {Promise<void>} resolves once the writes are done.
      */
     async setProfilePermissionPreset(preset, sessionId) {
+      if (preset === 'auto') {
+        // `auto` is the live Auto review option, not a configured preset: DSH
+        // reserves the name and refuses it in the permission.defaultPreset
+        // settings schema, so a write there lands on the schema default
+        // instead. Switch the open chat and leave the Profile default alone.
+        if (typeof sessionId !== 'string' || sessionId.length === 0) {
+          throw new Error('Auto review applies to one open chat; DSH cannot make it the Profile default')
+        }
+        await this.setSessionPermissionPreset(sessionId, preset)
+        return
+      }
       if (typeof sessionId === 'string' && sessionId.length > 0) {
         await this.setSessionPermissionPreset(sessionId, preset)
       }
