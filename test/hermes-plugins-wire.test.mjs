@@ -204,6 +204,8 @@ function bundleStub({
   change = { changed: true, application: 'applied' },
   versions = listedVersions([]),
   update = { from: '1.4.0', to: '1.5.0', step: 'install', result: { changed: true, application: 'applied', stage: 'install', target: KEY } },
+  install = { changed: true, application: 'applied', bundle: KEY, enabled: true },
+  remove = { changed: true, application: 'applied' },
 } = {}) {
   const state = {
     bundles,
@@ -212,10 +214,14 @@ function bundleStub({
     setBundleEnabledCalls: [],
     listVersionsCalls: [],
     updateBundleCalls: [],
+    installBundleCalls: [],
+    removeBundleCalls: [],
   }
   let changeAnswer = change
   let versionsAnswer = versions
   let updateAnswer = update
+  let installAnswer = install
+  let removeAnswer = remove
   return {
     state,
     surface: {
@@ -250,10 +256,22 @@ function bundleStub({
         if (bundle !== undefined) bundle.version = version
         return typeof updateAnswer === 'function' ? updateAnswer(...args) : updateAnswer
       },
+      async installBundle(...args) {
+        state.events.push('install')
+        state.installBundleCalls.push(args)
+        return typeof installAnswer === 'function' ? installAnswer(...args) : installAnswer
+      },
+      async removeBundle(...args) {
+        state.events.push('remove')
+        state.removeBundleCalls.push(args)
+        return typeof removeAnswer === 'function' ? removeAnswer(...args) : removeAnswer
+      },
     },
     setChange(next) { changeAnswer = next },
     setVersions(next) { versionsAnswer = next },
     setUpdate(next) { updateAnswer = next },
+    setInstall(next) { installAnswer = next },
+    setRemove(next) { removeAnswer = next },
   }
 }
 
@@ -821,26 +839,100 @@ test('plugins.manage forwards a failed update as 5026 in the host wording', asyn
   })
 })
 
-test('plugins.manage refuses install, remove and settings with 5026', async () => {
+test('plugins.manage installs a repository identifier and answers the installed row', async () => {
   await withSocket(async (socket, harness) => {
     const stub = bundleStub({ bundles: [structuredClone(PROFILE_BUNDLE)] })
     harness.host.plugins = stub.surface
-    for (const action of ['install', 'remove', 'settings']) {
-      const params = action === 'install'
-        ? { action, profile: 'default', name: '@acme/dsh-acme' }
-        : { action, profile: 'default', key: KEY }
-      const reply = await socket.call('plugins.manage', params)
-      assert.equal(reply.result, undefined, action + ' must not answer a result')
-      assert.equal(reply.error.code, 5026, action + ' must be refused')
-      // The refusal names the action and the only path DSH supports for it.
-      assert.ok(
-        reply.error.message.startsWith('plugins.manage ' + action + ' cannot be done from the phone'),
-        action + ' must name itself and the phone',
-      )
-      assert.match(reply.error.message, /"dsh plugin" command/, action + ' must name the supported path')
+    const reply = await socket.call('plugins.manage', {
+      action: 'install',
+      profile: 'default',
+      identifier: 'acme/dsh-acme',
+      enable: true,
+    })
+    assert.equal(reply.error, undefined, 'install must answer a result')
+    assert.equal(reply.result.ok, true)
+    assert.equal(reply.result.plugin_name, KEY)
+    assert.equal(reply.result.enabled, true)
+    assert.deepEqual(reply.result.missing_env, [])
+    // Hermex's + sheet treats owner/repo as a GitHub repository; pnpm's parser
+    // refuses that bare form, so the gateway hands it the shorthand. The enable
+    // toggle is part of the same call.
+    assert.deepEqual(stub.state.installBundleCalls, [['github:acme/dsh-acme', { enabled: true }]])
+  })
+})
+
+test('plugins.manage installs a Discover row at the spec its index publishes', async () => {
+  await withSocket(async (socket, harness) => {
+    const stub = bundleStub({ bundles: [structuredClone(PROFILE_BUNDLE)] })
+    harness.host.plugins = {
+      ...stub.surface,
+      async marketIndexes() {
+        return [{ url: 'https://index.example/catalog.json' }]
+      },
+      async marketSearch() {
+        return {
+          entries: [{
+            name: KEY,
+            versions: [{
+              version: '2.1.0',
+              install: { spec: '@acme/dsh-acme@2.1.0', registry: 'https://registry.example' },
+            }],
+          }],
+        }
+      },
     }
-    assert.deepEqual(stub.state.setBundleEnabledCalls, [], 'a lifecycle action must not reach the switch')
-    assert.deepEqual(stub.state.listVersionsCalls, [], 'a lifecycle action must not reach the registry')
+    const reply = await socket.call('plugins.manage', {
+      action: 'install',
+      profile: 'default',
+      catalog_name: KEY,
+      ref: '2.1.0',
+    })
+    assert.equal(reply.error, undefined, 'a catalog install must answer a result')
+    assert.equal(reply.result.plugin_name, KEY)
+    // The index owns the exact spec and registry; the catalog row only names
+    // the package and the pin the phone showed.
+    assert.deepEqual(stub.state.installBundleCalls, [['@acme/dsh-acme@2.1.0', { enabled: false, registry: 'https://registry.example' }]])
+  })
+})
+
+test('plugins.manage surfaces pending builds as 5026 instead of claiming an install', async () => {
+  await withSocket(async (socket, harness) => {
+    const stub = bundleStub({ bundles: [structuredClone(PROFILE_BUNDLE)] })
+    stub.setInstall({ changed: true, application: 'restart-required', bundle: KEY, pendingBuilds: ['esbuild'] })
+    harness.host.plugins = stub.surface
+    const reply = await socket.call('plugins.manage', {
+      action: 'install',
+      profile: 'default',
+      identifier: '@acme/dsh-acme@2.0.0',
+    })
+    assert.equal(reply.result, undefined, 'a pending build is not an install')
+    assert.equal(reply.error.code, 5026)
+    assert.match(reply.error.message, /esbuild/)
+    assert.match(reply.error.message, /dsh plugin --profile web add @acme\/dsh-acme@2\.0\.0/)
+  })
+})
+
+test('plugins.manage removes a profile bundle and answers ok', async () => {
+  await withSocket(async (socket, harness) => {
+    const stub = bundleStub({ bundles: [structuredClone(PROFILE_BUNDLE)] })
+    harness.host.plugins = stub.surface
+    const reply = await socket.call('plugins.manage', { action: 'remove', profile: 'default', key: KEY })
+    assert.equal(reply.error, undefined)
+    assert.deepEqual(reply.result, { ok: true, cleared_memory_provider: false })
+    assert.deepEqual(stub.state.removeBundleCalls, [[KEY]])
+  })
+})
+
+test('plugins.manage refuses a settings form with 5026', async () => {
+  await withSocket(async (socket, harness) => {
+    const stub = bundleStub({ bundles: [structuredClone(PROFILE_BUNDLE)] })
+    harness.host.plugins = stub.surface
+    const reply = await socket.call('plugins.manage', { action: 'settings', profile: 'default', key: KEY })
+    assert.equal(reply.result, undefined, 'settings must not answer a result')
+    assert.equal(reply.error.code, 5026)
+    assert.match(reply.error.message, /no per-plugin settings form/)
+    assert.deepEqual(stub.state.setBundleEnabledCalls, [], 'settings must not reach the switch')
+    assert.deepEqual(stub.state.installBundleCalls, [], 'settings must not reach install')
   })
 })
 

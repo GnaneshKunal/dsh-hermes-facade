@@ -14,10 +14,12 @@ import { statSync } from 'node:fs'
 import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import { basename, join, sep } from 'node:path'
 
+import { approvalInfoOf, modeForPreset, presetForMode } from './approvals.mjs'
 import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
 import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
-import { PLUGIN_CODES, listableBundle, pluginRowOf, pluginsBodyOf, toggleReplyOf, updateReplyOf, parseManageParams } from './plugins.mjs'
+import { installSpecOf, installTargetOf } from './plugin-catalog.mjs'
+import { PLUGIN_CODES, installReplyOf, listableBundle, pluginRowOf, pluginsBodyOf, toggleReplyOf, updateReplyOf, parseManageParams } from './plugins.mjs'
 
 /**
  * Build an RPC error with an explicit JSON-RPC code.
@@ -138,6 +140,13 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       const effort = state.json?.effective_effort ?? state.json?.effort
       if (typeof effort === 'string' && effort.length > 0) session.reasoning_effort = effort
     } catch { /* the effort is advisory */ }
+    // The Approvals screen restores its selected mode from session.info. Read
+    // the durable projection so a restart or a phone reconnect shows the host's
+    // actual preset rather than the last value this process happened to send.
+    try {
+      const preset = await host?.sessionPermissionPreset?.(backendId)
+      if (typeof preset === 'string' && preset.length > 0) session.permission_preset = preset
+    } catch { /* the permission state is advisory for the attach */ }
     return session
   }
 
@@ -164,6 +173,12 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       const effort = reasoning.json?.effective_effort ?? reasoning.json?.effort
       if (typeof effort === 'string' && effort.length > 0) value.effort = effort
     } catch { /* the effort is advisory */ }
+    // A draft has no session projection yet; its Approvals row should show the
+    // profile default it will receive when the first prompt promotes it.
+    try {
+      const preset = await host?.defaultPermissionPreset?.()
+      if (typeof preset === 'string' && preset.length > 0) value.permission = preset
+    } catch { /* the permission default is advisory */ }
     defaultsCache = { at: Date.now(), value }
     return value
   }
@@ -196,6 +211,10 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
     const model = typeof draft.model === 'string' && draft.model.length > 0 ? draft.model : defaults.model
     const provider = typeof draft.provider === 'string' && draft.provider.length > 0 ? draft.provider : defaults.provider
     const effort = typeof draft.effort === 'string' && draft.effort.length > 0 ? draft.effort : defaults.effort
+    // A draft can carry its own YOLO toggle before it becomes a DSH session;
+    // otherwise it shows the profile default it will inherit on promotion.
+    const approval = approvalInfoOf(defaults.permission)
+    const yolo = typeof draft.yolo === 'boolean' ? draft.yolo : approval.yolo
     return {
       session_id: draft.id,
       running: false,
@@ -206,7 +225,8 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       ...(typeof model === 'string' && model.length > 0 ? { model } : {}),
       ...(typeof provider === 'string' && provider.length > 0 ? { provider } : {}),
       ...(typeof effort === 'string' && effort.length > 0 ? { reasoning_effort: effort } : {}),
-      yolo: false,
+      yolo,
+      approval_mode: yolo ? 'off' : approval.approval_mode,
       terminal_backend: TERMINAL_BACKEND,
     }
   }
@@ -458,10 +478,20 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (text.trim().length === 0 && images.length === 0) throw rpcError(-32602, 'text required')
         // The first prompt is when a draft becomes a real DSH session, in the
         // folder the composer picked (or the host default when it picked none).
+        const draftYolo = sessions.draft(sessionId)?.yolo === true
         try {
           await sessions.promote(sessionId)
         } catch (error) {
           throw rpcError(-32000, String(error?.message ?? error))
+        }
+        // A YOLO toggle set on the draft is a promise about the first turn; do
+        // not start it under a weaker policy if the host refused the switch.
+        if (draftYolo) {
+          try {
+            await host.setSessionPermissionPreset(sessions.resolve(sessionId), 'danger-full-access')
+          } catch (error) {
+            throw rpcError(-32000, 'YOLO could not be applied: ' + String(error?.message ?? error))
+          }
         }
         const accepted = await runner.start({ sessionId, text, images })
         bumpRevision(sessionId)
@@ -635,19 +665,84 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
             effort: String(applied.json?.effective_effort ?? value),
           }
         }
-        // Fast mode and yolo are not DSH settings. Echoing success used to make
-        // the phone display a state the host never stored; a key-level refusal
-        // keeps config.set itself available and lets those controls revert.
+        // Fast mode has no DSH equivalent. Echoing success used to make the
+        // phone display a state the host never stored; a key-level refusal
+        // keeps config.set itself available and lets that control revert.
         if (key === 'fast') {
           throw rpcError(-32000, 'config.set fast is not supported by DeepSeek Harness')
         }
-        if (key === 'yolo') {
-          throw rpcError(-32000, 'config.set yolo is not supported by DeepSeek Harness')
+        if (key === 'approvals.mode') {
+          // Hermex's profile-wide mode maps onto DSH permission presets: manual
+          // asks, smart runs Auto review, off uses Full access. DSH stores a
+          // default for future sessions and a per-session override, so both are
+          // written; the reply must echo key/value or the app reports an
+          // unknown outcome.
+          const preset = presetForMode(value)
+          if (preset === undefined) throw rpcError(-32602, 'unknown approval mode: ' + value)
+          if (typeof host?.setProfilePermissionPreset !== 'function') {
+            throw rpcError(-32000, 'approval mode is not available on this host')
+          }
+          // A draft has no DSH session yet; its info reads the default and the
+          // promotion applies it. A real chat is switched through its own
+          // /permission command, which can resume a cold agent first.
+          const draft = sessionId.length > 0 ? sessions.draft(sessionId) : undefined
+          const isDraft = draft !== undefined && sessions.resolve(sessionId) === sessionId
+          await host.setProfilePermissionPreset(preset, isDraft ? undefined : (sessionId.length > 0 ? sessions.resolve(sessionId) : undefined))
+          // New chats read the default from defaultState(); drop the short
+          // cache so the next draft info shows the mode just selected.
+          defaultsCache = undefined
+          return {
+            ok: true,
+            key: 'approvals.mode',
+            scope: 'profile',
+            value,
+            confirm_required: false,
+            deferred: false,
+          }
         }
-        // personality and approvals.mode are Profile-wide host writes DSH has no
-        // equivalent for. A key-level error keeps this write failing without
-        // marking config.set itself unavailable, which would disable the model,
-        // effort and Fast controls on every chat of the connection.
+        if (key === 'yolo') {
+          // YOLO is the per-chat form of the same idea: Full access without
+          // approval prompts. A draft has no DSH session yet, so remember the
+          // choice and apply it when the first prompt promotes the chat.
+          if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+          const enabled = value === 'on' || value === '1' || value === 'true'
+          const draft = sessions.draft(sessionId)
+          const isDraft = draft !== undefined && sessions.resolve(sessionId) === sessionId
+          if (isDraft) {
+            if (!enabled) {
+              const fallback = await host?.defaultPermissionPreset?.()
+              if (fallback === 'danger-full-access') {
+                throw rpcError(-32000, "YOLO is locked on by this Profile's Off approval mode")
+              }
+            }
+            sessions.update(sessionId, { yolo: enabled })
+            return { ok: true, key: 'yolo', value: enabled ? '1' : '0', scope: 'session' }
+          }
+          let preset
+          if (enabled) {
+            preset = 'danger-full-access'
+          } else {
+            const fallback = await host?.defaultPermissionPreset?.()
+            if (fallback === 'danger-full-access') {
+              throw rpcError(-32000, "YOLO is locked on by this Profile's Off approval mode")
+            }
+            preset = fallback ?? 'workspace-write'
+          }
+          if (typeof host?.setSessionPermissionPreset !== 'function') {
+            throw rpcError(-32000, 'YOLO is not available on this host')
+          }
+          const applied = await host.setSessionPermissionPreset(sessions.resolve(sessionId), preset)
+          return {
+            ok: true,
+            key: 'yolo',
+            value: applied === 'danger-full-access' ? '1' : '0',
+            scope: 'session',
+          }
+        }
+        // personality is a Profile-wide host write DSH has no equivalent for.
+        // A key-level error keeps this write failing without marking config.set
+        // itself unavailable, which would disable the model and effort controls
+        // on every chat of the connection.
         throw rpcError(-32000, 'config.set ' + key + ' is not supported by DeepSeek Harness')
       }
       case 'session.control.read': {
@@ -688,9 +783,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
          *
          * @returns {Promise<object|null>} the row, or null when the read failed.
          */
-        async function readBackRow() {
+        async function readBackRow(key = parsed.key) {
           return host.plugins.listBundles()
-            .then(bundles => bundles.map(pluginRowOf).find(candidate => candidate?.key === parsed.key) ?? null)
+            .then(bundles => bundles.map(pluginRowOf).find(candidate => candidate?.key === key) ?? null)
             .catch(() => null)
         }
         switch (parsed.action) {
@@ -824,16 +919,55 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
             }
             return updateReplyOf(update, await readBackRow())
           }
-          case 'install':
-          case 'remove':
+          case 'install': {
+            // Hermex sends either a repository identifier (the + sheet) or a
+            // catalog name plus the row's pin (Discover). The host owns the
+            // pnpm install either way; this case only resolves the catalog
+            // name to the exact spec its index publishes.
+            const enable = p.enable === true
+            let target
+            if (typeof p.identifier === 'string' && p.identifier.trim().length > 0) {
+              target = { spec: installSpecOf(p.identifier) }
+            } else if (typeof p.catalog_name === 'string' && p.catalog_name.trim().length > 0) {
+              target = await installTargetOf(host, p.catalog_name.trim(), typeof p.ref === 'string' ? p.ref : undefined)
+            } else {
+              throw rpcError(PLUGIN_CODES.invalidParams, 'plugins.manage install needs identifier or catalog_name')
+            }
+            const change = await host.plugins.installBundle(target.spec, {
+              enabled: enable,
+              ...(target.registry === undefined ? {} : { registry: target.registry }),
+            })
+            if (change?.application === 'failed' || change?.application === 'cancelled') {
+              const detail = change?.error?.diagnostic ?? change?.error?.code ?? change?.application
+              throw rpcError(PLUGIN_CODES.refused, String(detail))
+            }
+            // DSH refuses to run a package's build scripts without explicit
+            // approval. Reporting that as a success would leave the phone
+            // believing a plugin is active that the host never loaded.
+            if (Array.isArray(change?.pendingBuilds) && change.pendingBuilds.length > 0) {
+              throw rpcError(
+                PLUGIN_CODES.refused,
+                'This plugin needs build-script approval for: ' + change.pendingBuilds.join(', ') +
+                  '. Run `dsh plugin --profile web add ' + target.spec + '` on the host and approve the build.',
+              )
+            }
+            const row = await readBackRow(change?.bundle ?? target.name)
+            return installReplyOf(change, row, target.name ?? change?.bundle ?? target.spec)
+          }
+          case 'remove': {
+            const change = await host.plugins.removeBundle(parsed.key)
+            if (change?.application === 'failed' || change?.application === 'cancelled') {
+              const detail = change?.error?.diagnostic ?? change?.error?.code ?? change?.application
+              throw rpcError(PLUGIN_CODES.refused, String(detail))
+            }
+            return { ok: true, cleared_memory_provider: false }
+          }
           case 'settings':
-            // DSH owns plugin lifecycle: "dsh plugin add|remove" is the only path
-            // for those, and there is no per-plugin settings form to render. An
-            // update is answered above, for the packages DSH can replace.
+            // DSH has no per-plugin settings form to render. An update is
+            // answered above, for the packages DSH can replace.
             throw rpcError(
               PLUGIN_CODES.refused,
-              'plugins.manage ' + parsed.action + ' cannot be done from the phone: DeepSeek Harness installs and ' +
-                'removes plugins through the "dsh plugin" command, and has no per-plugin settings form.',
+              'plugins.manage settings cannot be done from the phone: DeepSeek Harness has no per-plugin settings form.',
             )
           default:
             throw rpcError(4021, 'plugins.manage action "' + String(parsed.action) + '" is not supported')

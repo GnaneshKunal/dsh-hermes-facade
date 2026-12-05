@@ -10,6 +10,7 @@
  * @module dsh-hermes-facade/src/hermes/turn
  */
 
+import { approvalInfoOf } from './approvals.mjs'
 import { publishSessionsChanged } from './events.mjs'
 import { TERMINAL_BACKEND } from './protocol.mjs'
 import { usageOf } from './shapes.mjs'
@@ -37,9 +38,10 @@ function jsonOf(data) {
  *
  * @param {object} backend facade client.
  * @param {string} sessionId session id.
+ * @param {object} [host] DSH host adapter.
  * @returns {Promise<object>} info fields without `running`.
  */
-async function infoPayload(backend, sessionId) {
+async function infoPayload(backend, sessionId, host) {
   // The Files/Git entries appear only when the host names a local backend.
   const info = { session_id: sessionId, terminal_backend: TERMINAL_BACKEND }
   try {
@@ -72,6 +74,13 @@ async function infoPayload(backend, sessionId) {
     const effort = reasoning.json?.effective_effort ?? reasoning.json?.effort
     if (typeof effort === 'string' && effort.length > 0) info.reasoning_effort = effort
   } catch { /* the effort is advisory */ }
+  // The Approvals row is restored from every session.info frame. A missing
+  // read leaves the keys absent, which the app treats as no change; the
+  // default (`manual`) is only assumed when the projection itself is absent.
+  try {
+    const preset = await host?.sessionPermissionPreset?.(sessionId)
+    Object.assign(info, approvalInfoOf(preset))
+  } catch { /* the permission state is advisory for the turn */ }
   return info
 }
 
@@ -81,6 +90,7 @@ async function infoPayload(backend, sessionId) {
  * @param {object} options.backend facade client.
  * @param {object} options.hub event hub.
  * @param {Function} options.requestClient reverse-request sender.
+ * @param {object} [options.host] DSH host adapter, for the approval projection.
  * @param {object} [options.logger] logger.
  * @param {() => number} [options.now] epoch seconds.
  * @param {number} [options.interactionTimeoutMs] ask lifetime; 0 parks the ask.
@@ -90,6 +100,7 @@ export function createTurnRunner({
   backend,
   hub,
   requestClient,
+  host,
   resolveBackendSession = id => id,
   onSettled,
   logger = console,
@@ -170,7 +181,7 @@ export function createTurnRunner({
         throw new Error(String(detail))
       }
       const controller = new AbortController()
-      const info = await infoPayload(backend, backendSessionId)
+      const info = await infoPayload(backend, backendSessionId, host)
       // The phone holds the draft id for this chat; every frame speaks it.
       info.session_id = sessionId
       const wasRunning = active.has(sessionId)

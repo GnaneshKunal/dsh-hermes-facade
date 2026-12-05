@@ -663,6 +663,98 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
       return (Array.isArray(value?.items) ? value.items : [])
         .filter(item => includeSubagent || item?.origin !== 'subagent')
     },
+
+    /**
+     * The preset DSH applies to a fresh session.
+     *
+     * This is the effective default from DSH's permission-preset catalog, not
+     * a facade guess: the catalog folds the profile setting and the composed
+     * defaults. An unavailable catalog is advisory, not a reason to refuse a
+     * chat, so the caller gets undefined and falls back to `manual`.
+     * @returns {Promise<string|undefined>} preset.
+     */
+    async defaultPermissionPreset() {
+      try {
+        const value = await invoke('permissionPresets', 'catalog', {})
+        return typeof value?.defaultPreset === 'string' && value.defaultPreset.length > 0
+          ? value.defaultPreset
+          : undefined
+      } catch {
+        return undefined
+      }
+    },
+
+    /**
+     * The permission preset one session currently carries.
+     *
+     * DSH folds the durable `permission/preset` and knob events into the
+     * `permissions` projection, so this is the real state after a restart,
+     * not the last value the phone happened to send.
+     * @param {string} sessionId session id.
+     * @returns {Promise<string|undefined>} preset, undefined when the host has no projection.
+     */
+    async sessionPermissionPreset(sessionId) {
+      try {
+        const value = await invoke('session', 'projections', { request: { sessionId } })
+        const current = value?.values?.permissions?.currentValue
+        return typeof current === 'string' && current.length > 0 ? current : undefined
+      } catch {
+        return undefined
+      }
+    },
+
+    /**
+     * Switch one session to a preset through DSH's own `/permission` command.
+     *
+     * The command's `agentId` lookup is what makes a cold session usable:
+     * the gateway resumes the agent before the handler runs, whereas the
+     * `permissionPresets/set` Remote refuses a persisted-only session. The
+     * command also appends the durable `permission/preset` event, so the
+     * change survives a restart.
+     * @param {string} sessionId session id.
+     * @param {string} preset permission preset.
+     * @returns {Promise<string>} the session's current preset after the switch.
+     */
+    async setSessionPermissionPreset(sessionId, preset) {
+      const execution = await this.executeCommand({ sessionId, line: '/permission ' + preset })
+      if (execution === undefined) throw new Error('the host offers no /permission command')
+      if (execution.result.kind === 'error') {
+        throw new Error(execution.result.text.length > 0 ? execution.result.text : 'permission switch refused')
+      }
+      return (await this.sessionPermissionPreset(sessionId)) ?? preset
+    },
+
+    /**
+     * Set the profile default for future sessions.
+     * @param {string} preset permission preset.
+     * @returns {Promise<void>} resolves once DSH stored the setting.
+     */
+    async setDefaultPermissionPreset(preset) {
+      await invoke('settings', 'mutate', {
+        ns: 'permission',
+        ops: [{ op: 'set', path: ['defaultPreset'], value: preset }],
+      })
+    },
+
+    /**
+     * Apply one Hermex profile mode to the default and the chat that wrote it.
+     *
+     * DSH keeps a default for future sessions and a per-session override for
+     * existing ones. Hermex's screen says "All chats in this Profile", but
+     * resuming every cold session just to rewrite its permission would spawn
+     * an agent per chat; the default covers new chats and the current chat is
+     * switched explicitly. Other open chats keep their own honest mode until
+     * the user changes them.
+     * @param {string} preset permission preset.
+     * @param {string} [sessionId] session to switch now.
+     * @returns {Promise<void>} resolves once the writes are done.
+     */
+    async setProfilePermissionPreset(preset, sessionId) {
+      if (typeof sessionId === 'string' && sessionId.length > 0) {
+        await this.setSessionPermissionPreset(sessionId, preset)
+      }
+      await this.setDefaultPermissionPreset(preset)
+    },
     /**
      * List the user-invocable skills for the newest session. DSH's catalog is
      * per session composition (cwd and preset), while the Skills screen is
@@ -1633,6 +1725,53 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
        */
       async updateBundle(name, version, options) {
         return invoke('pluginManager', 'updateBundle', { name, version, options })
+      },
+
+      /**
+       * Install one bundle from a pnpm spec.
+       *
+       * The host owns the install: it resolves the spec, runs pnpm in the
+       * profile, checks the bundle, and restores the profile on failure. A
+       * result with `pendingBuilds` means the package's scripts need explicit
+       * approval; the caller must surface that instead of claiming success.
+       * @param {string} spec pnpm install spec.
+       * @param {object} [options] install options.
+       * @returns {Promise<object>} ChangeResult.
+       */
+      async installBundle(spec, options = {}) {
+        return invoke('pluginManager', 'installBundle', { spec, options })
+      },
+
+      /**
+       * Remove one profile-owned bundle.
+       * @param {string} name package name.
+       * @returns {Promise<object>} ChangeResult.
+       */
+      async removeBundle(name) {
+        return invoke('pluginManager', 'removeBundle', { name })
+      },
+
+      /**
+       * The plugin-market index sources the user configured.
+       * @returns {Promise<Array<object>>} MarketIndexSummary rows.
+       */
+      async marketIndexes() {
+        return invoke('pluginMarket', 'listIndexes', {})
+      },
+
+      /**
+       * One page of a configured plugin index.
+       * @param {string} url configured index URL.
+       * @param {string} text fuzzy text; empty selects every plugin.
+       * @param {number} offset page offset.
+       * @param {number} limit page size (1-100).
+       * @returns {Promise<object>} MarketSearchResult.
+       */
+      async marketSearch(url, text, offset, limit) {
+        return invoke('pluginMarket', 'search', {
+          url,
+          query: { text, sort: { kind: 'index' }, offset, limit },
+        })
       },
     },
 

@@ -890,6 +890,114 @@ test('config.set applies a model and an effort and echoes the host fields', asyn
   }
 })
 
+test('config.set maps the Hermex approval modes onto DSH permission presets', async () => {
+  const harness = await boot()
+  const calls = []
+  harness.host.defaultPermissionPreset = async () => 'workspace-write'
+  harness.host.sessionPermissionPreset = async () => 'workspace-write'
+  harness.host.setSessionPermissionPreset = async (sessionId, preset) => {
+    calls.push(['session', sessionId, preset])
+    return preset
+  }
+  harness.host.setProfilePermissionPreset = async (preset, sessionId) => {
+    calls.push(['profile', preset, sessionId])
+  }
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+
+      // Smart is DSH's Auto review preset; the chat that wrote it is switched
+      // now and the profile default covers chats started later.
+      const smart = await socket.call('config.set', {
+        session_id: 'sess-mock',
+        profile: 'default',
+        key: 'approvals.mode',
+        value: 'smart',
+      })
+      assert.equal(smart.error, undefined, 'approvals.mode must be accepted')
+      assert.deepEqual(smart.result, {
+        ok: true,
+        key: 'approvals.mode',
+        scope: 'profile',
+        value: 'smart',
+        confirm_required: false,
+        deferred: false,
+      })
+      assert.deepEqual(calls, [['profile', 'auto', 'sess-mock']])
+
+      // A mode Hermex has no preset for is refused before the host is asked.
+      const bad = await socket.call('config.set', { session_id: 'sess-mock', key: 'approvals.mode', value: 'paranoid' })
+      assert.equal(bad.error.code, -32602)
+      assert.equal(calls.length, 1, 'an unknown mode must not reach the host')
+
+      // YOLO is the per-chat Full access switch and answers the applied value.
+      const yolo = await socket.call('config.set', { session_id: 'sess-mock', key: 'yolo', value: 'on' })
+      assert.equal(yolo.error, undefined)
+      assert.deepEqual(yolo.result, { ok: true, key: 'yolo', value: '1', scope: 'session' })
+      assert.deepEqual(calls.at(-1), ['session', 'sess-mock', 'danger-full-access'])
+
+      // The Approvals screen restores from session.info, which reads the durable
+      // projection rather than the last value this process sent.
+      const resumed = await socket.call('session.resume', { session_id: 'sess-mock', profile: 'default', omit_messages: true })
+      assert.equal(resumed.result.info.approval_mode, 'manual')
+      assert.equal(resumed.result.info.yolo, false)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('GET /api/dashboard/plugins/catalog serves Hermex Discover from the plugin index', async () => {
+  const harness = await boot()
+  harness.host.plugins = {
+    async marketIndexes() {
+      return [{ url: 'https://index.example/catalog.json' }]
+    },
+    async marketSearch(url, text, offset) {
+      if (offset > 0) return { entries: [], nextOffset: undefined }
+      return {
+        entries: [{
+          name: '@acme/one',
+          title: { en: 'One' },
+          description: { en: 'First plugin' },
+          repository: { url: 'https://github.com/acme/one' },
+          versions: [{ version: '1.2.0', install: { spec: '@acme/one@1.2.0' } }],
+        }],
+        nextOffset: undefined,
+      }
+    },
+  }
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const reply = await api(harness.base, '/api/dashboard/plugins/catalog', { cookie })
+    assert.equal(reply.status, 200)
+    assert.equal(reply.json.entries.length, 1)
+    assert.equal(reply.json.entries[0].name, '@acme/one')
+    assert.equal(reply.json.entries[0].title, 'One')
+    // A registry entry's pin is its version; a Git entry's is its commit.
+    assert.equal(reply.json.entries[0].sha, '1.2.0')
+    assert.equal(reply.json.entries[0].version, '1.2.0')
+    assert.deepEqual(reply.json.removed, [])
+
+    // A broken index is an empty catalogue, not a failed screen: the app keeps
+    // its own + sheet for a repository install.
+    harness.host.plugins.marketIndexes = async () => {
+      throw new Error('index unreachable')
+    }
+    const empty = await api(harness.base, '/api/dashboard/plugins/catalog', { cookie })
+    assert.equal(empty.status, 200)
+    assert.deepEqual(empty.json, { entries: [], removed: [] })
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 
 test('transcript pages carry the host row id and keep it stable across pages', async () => {
   const harness = await boot()

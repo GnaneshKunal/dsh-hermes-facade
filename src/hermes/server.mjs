@@ -20,6 +20,7 @@ import { basename, extname, join, resolve, sep } from 'node:path'
 import { convertToWav, NO_CONVERTER_CODE, WAV_MIME_TYPES } from './audio.mjs'
 import { createBackend } from './backend.mjs'
 import { createFileRoutes } from './files.mjs'
+import { catalogOf } from './plugin-catalog.mjs'
 import { createPathFence } from './fence.mjs'
 import {
   branches, commitContext, commitRepo, fileDiff, findGitRoot, GitRefusal, pushRepo,
@@ -511,6 +512,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     backend,
     hub,
     requestClient: requests.call,
+    host,
     resolveBackendSession: id => sessions.resolve(id),
     onSettled: id => bumpRevision(id),
     logger,
@@ -1327,6 +1329,21 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     if (method === 'GET' && path === '/api/commands') {
       const reply = await backend.call('GET', '/api/commands')
       sendJson(res, 200, commandsOf(reply.json ?? {}))
+      return
+    }
+    // Hermex's Discover tab. DSH has no Hermes dashboard catalog; its optional
+    // plugin market reads the index sources the user configured in the Web
+    // Plugins page. An empty catalog is a real answer, not a failed method:
+    // the app then offers its empty state and the + sheet still installs from
+    // a repository. A market failure is logged and answered empty rather than
+    // turning the whole screen into an error.
+    if (method === 'GET' && path === '/api/dashboard/plugins/catalog') {
+      try {
+        sendJson(res, 200, await catalogOf(host))
+      } catch (error) {
+        logger.warn?.('hermes-gateway: plugin catalog failed: ' + String(error?.message ?? error))
+        sendJson(res, 200, { entries: [], removed: [] })
+      }
       return
     }
     // The in-chat Files browser. Every route fences the client's absolute path
