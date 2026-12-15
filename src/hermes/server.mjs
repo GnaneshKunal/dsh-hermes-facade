@@ -46,7 +46,8 @@ import {
 } from './protocol.mjs'
 import { createSessionRegistry } from './sessions.mjs'
 import { commandsOf, modelOptionsOf, sessionRowOf, transcriptRowOf } from './shapes.mjs'
-import { createTurnRunner } from './turn.mjs'
+import { createForeignTurns } from './foreign.mjs'
+import { createTurnRunner, infoPayload } from './turn.mjs'
 import { acceptUpgrade } from './ws.mjs'
 
 /** Largest accepted JSON body. */
@@ -464,16 +465,31 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     return revision
   }
 
+  /** Followers of turns other clients start; created below, read lazily. */
+  let foreign
   const runner = createTurnRunner({
     backend,
     hub,
     requestClient: requests.call,
     resolveBackendSession: id => sessions.resolve(id),
     onSettled: id => bumpRevision(id),
+    externalBusy: id => foreign?.isActive(id) === true,
     logger,
   })
+  // A prompt sent from the DSH web UI, the CLI or another phone runs on the
+  // same DSH session; a chat open on it here shows that turn (Hermex #1881).
+  foreign = typeof host?.follow === 'function'
+    ? createForeignTurns({
+      host,
+      hub,
+      runner,
+      sessions,
+      infoOf: backendId => infoPayload(backend, backendId),
+      logger,
+    })
+    : undefined
   const methods = createMethods({
-    backend, hub, runner, requests, sessions, uploadsDir: uploads, host, bumpRevision, logger,
+    backend, hub, runner, requests, sessions, uploadsDir: uploads, host, foreign, bumpRevision, logger,
     transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
   })
 
@@ -1698,7 +1714,10 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     if (connection === undefined) return
     connections.add(connection)
     hub.attach(connection)
-    connection.on('close', () => connections.delete(connection))
+    connection.on('close', () => {
+      connections.delete(connection)
+      foreign?.release(connection)
+    })
     connection.sendJson({
       jsonrpc: '2.0',
       method: 'event',
@@ -1744,6 +1763,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     try {
       const result = await methods.dispatch(frame.method, frame.params ?? {})
       connection.sendJson({ jsonrpc: '2.0', id: frame.id, result })
+      noteOpened(connection, frame.method, frame.params ?? {}, result)
     } catch (error) {
       connection.sendJson({
         jsonrpc: '2.0',
@@ -1753,6 +1773,31 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
           message: String(error?.message ?? error),
         },
       })
+    }
+  }
+
+  /**
+   * Keep the foreign-turn follower in step with the chats a socket has open.
+   *
+   * A chat attaches with `session.resume` (`HermesConversation.swift:195`), and
+   * a new chat starts from `session.create`, so those open a session on this
+   * socket. A draft gets its DSH session on its first `prompt.submit`, which is
+   * when it can be followed. The follow starts after the reply, so its frames
+   * come after the resume snapshot the chat begins from.
+   *
+   * @param {object} connection websocket connection.
+   * @param {string} method method name.
+   * @param {object} params request params.
+   * @param {object} result reply.
+   * @returns {void}
+   */
+  function noteOpened(connection, method, params, result) {
+    if (foreign === undefined) return
+    if (method === 'session.resume' || method === 'session.create') {
+      const id = String(result?.session_id ?? params.session_id ?? '')
+      if (id.length > 0) foreign.open(connection, id)
+    } else if (method === 'prompt.submit') {
+      foreign.refresh(String(params.session_id ?? ''))
     }
   }
 
@@ -1814,6 +1859,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      */
     close() {
       runner.dispose()
+      foreign?.dispose()
       changes.dispose()
       for (const connection of connections) {
         try { connection.close(1001, 'server stopping') } catch { /* already gone */ }

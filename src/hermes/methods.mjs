@@ -178,7 +178,7 @@ function projectOf(workspace) {
  * @param {object} [options.logger] logger.
  * @returns {{dispatch: Function, unavailable: Set<string>}} methods.
  */
-export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, bumpRevision = () => {}, transcript, logger = console }) {
+export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, foreign, bumpRevision = () => {}, transcript, logger = console }) {
   const unavailable = new Set()
 
   /**
@@ -388,9 +388,11 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
     const priority = { starting: 0, streaming: 1, waiting: 2 }
     /** key -> status. */
     const states = new Map()
-    for (const sessionId of new Set([...runner.active.keys(), ...runner.starting, ...asked])) {
+    // A turn another client started on a chat open here is Working too.
+    const foreignIds = new Set(foreign?.activeIds() ?? [])
+    for (const sessionId of new Set([...runner.active.keys(), ...runner.starting, ...asked, ...foreignIds])) {
       const status = asked.has(sessionId) ? 'waiting'
-        : runner.active.has(sessionId) ? 'streaming'
+        : runner.active.has(sessionId) || foreignIds.has(sessionId) ? 'streaming'
           : 'starting'
       for (const key of activeKeysOf(sessionId)) {
         const previous = states.get(key)
@@ -586,8 +588,14 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         }
         throw rpcError(-32000, "DeepSeek Harness cannot change a session's folder after its first message; start a new chat in that folder")
       }
-      case 'session.interrupt':
-        return runner.interrupt(String(p.session_id ?? ''))
+      case 'session.interrupt': {
+        const sessionId = String(p.session_id ?? '')
+        const own = await runner.interrupt(sessionId)
+        if (own.interrupted === true) return own
+        // Stop works on a turn another client started too, as on a Hermes host:
+        // DSH cancels it and its turn/end ends it on the phone.
+        return (await foreign?.interrupt(sessionId)) ?? own
+      }
       case 'session.steer':
         return runner.steer(String(p.session_id ?? ''), String(p.text ?? ''))
       case 'session.close':

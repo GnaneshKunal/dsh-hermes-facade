@@ -128,17 +128,17 @@ refusing it withdraws approvals silently.
 | `session.list` | every facade session in the REST row shape (`id`, `resolved_id`, title, flags, timestamps, model/cwd when known) |
 | `session.most_recent` | no-op acknowledgement |
 | `session.create` | creates a DSH session (optional `cwd`, `model`, `provider`) |
-| `session.resume` | live state only (`messages_omitted`); the transcript is read over REST. An explicit `omit_messages: false` (Redde) carries the newest 500 transcript rows |
+| `session.resume` | live state only (`messages_omitted`); the transcript is read over REST. A resumed (or created) chat's DSH session is followed (`src/hermes/foreign.mjs`), so a turn another client starts on it (DSH web UI, CLI, another phone) streams into the open chat (Hermex 2.5 #1881). Each socket follows its 4 most recently opened chats, and a closed socket stops its followers once any foreign turn they show has ended An explicit `omit_messages: false` (Redde) carries the newest 500 transcript rows |
 | `session.title` | rename through the facade; omitting `title` reads the current one |
 | `session.branch` | fork through the facade; refused with the host's reason when the session has no completed turn |
-| `session.interrupt` | stops the running turn; answers `{status: interrupted|not_interrupted, interrupted}` |
+| `session.interrupt` | stops the running turn, including one another client started on a followed chat (DSH `session/cancel`; its `turn/end` ends it on the phone); answers `{status: interrupted|not_interrupted, interrupted}` |
 | `session.steer` | queues a mid-run message |
 | `session.delete` | refused: DSH has no session-delete primitive |
-| `session.active_list` | `{sessions:[{session_key, status}]}` for the live dots: an accepted prompt is `starting` until the turn goes live, a running turn is `streaming`, an open approval/clarify is `waiting`, idle sessions are omitted. A promoted draft is listed under both its draft id and its stored DSH session id |
+| `session.active_list` | `{sessions:[{session_key, status}]}` for the live dots: an accepted prompt is `starting` until the turn goes live, a running turn is `streaming`, an open approval/clarify is `waiting`, idle sessions are omitted. Another client's turn on a followed chat is `streaming` too. A promoted draft is listed under both its draft id and its stored DSH session id |
 | `command.dispatch` | executes one host command through `commands/execute`: `{name, argument, session_id}` → `{type:'exec', output}` for a normal command. `/goal` is translated to DSH's grammar (`status`/`show` → status, `done`/`stop` → clear, `pause`/`resume`/`clear` unchanged, any other text an objective; DSH-only `wait`/`gate`/`draft`/`unwait` are refused). A host command error answers `-32000` with the host's wording; there is no `{type:'send'}` kickoff because DSH's own goal driver continues the goal |
 | `session.control.read` | `{control:{goal:{title,status,turns_used,max_turns}}}` or `{control:{}}`; status maps `active|paused|blocked|complete` → `active|paused|blocked|done`. No loop or heartbeat keys are emitted (no DSH primitive), so the phone hides those rows |
 | `session.events.since` | `{latest_seq, epoch, truncated, events}`, contiguous per session |
-| `prompt.submit` | starts a turn and returns `{status: streaming|queued}`; a second submit while one runs is queued, not refused. Each image-upload path inside the facade uploads root (realpath-checked) becomes a native image part; the app's two-line vision reference stays in the user text so Hermex rebuilds the chip after reload |
+| `prompt.submit` | starts a turn and returns `{status: streaming|queued}`; a second submit while one runs (the phone's own or another client's on a followed chat) is queued, not refused, and starts when DSH ends that turn. Each image-upload path inside the facade uploads root (realpath-checked) becomes a native image part; the app's two-line vision reference stays in the user text so Hermex rebuilds the chip after reload |
 | `images` on `/api/chat/start` | only the loopback Hermes listener may name a `path` (or send any image): a cookie request carrying at least one valid image entry answers 400, so the Legacy listener remains attachment-free and no host file can be named from a browser session. An empty array, or one whose entries all fail the mediaType/data/path filter, is ignored and the text still starts |
 | `file.attach` | stages one document under the facade uploads root and answers `{attached:true, path, ref_text}`; names are sanitized, the body is capped at 25 MiB, and `ref_text` quotes the path when it contains whitespace. An invalid data URL answers `-32602` |
 | `approval.respond` | `{session_id, request_id, choice: once|session|always|deny}` -> `{resolved}` |
@@ -247,7 +247,7 @@ redeemed a ticket, and this host serves one profile, so every socket gets them.
 | Type | Payload |
 |---|---|
 | `session.info` | `{session_id, running, turn_started_at}`; `running:false` settles the turn |
-| `message.start` | `{role:"assistant"}` |
+| `message.start` | `{role:"assistant"}` for the phone's own turn. For another client's turn on a followed chat, `{role:"assistant", turn_id}` after `session.info {running:true}`, sent once DSH has appended the turn's `user/message` (or on its first output if it has none). The prompt is never in a frame: the client reads the newest transcript rows once and shows the one unseen user row (`HermesChatTurnCoordinator.swift` `showSavedPrompt`). `turn_id` makes it wait for `session.info {running:false}`, sent after `message.complete` when DSH's `turn/end` arrives. A turn already running when the chat opens is adopted without a `message.start`, because the resume snapshot already began it |
 | `message.delta` | `{text}` |
 | `message.interim` | `{text, already_streamed}` |
 | `reasoning.delta` | `{text}` |

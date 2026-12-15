@@ -1674,12 +1674,22 @@ export function createDshHost({ ctx, logger = console }) {
 
     /**
      * Stream a session's live frames.
+     *
+     * `session/follow` opens with one `snapshot` frame (a history window plus
+     * the session's projections, `dsh-api-session-controller` `types.ts`
+     * SessionFollowFrame), then ordered durable `event` frames and, with
+     * `assistantStream`, the process-local `assistant-stream` frames. The
+     * foreign-turn follower only needs the snapshot's projections, so it asks
+     * for a small window; the chat stream keeps DSH's default.
+     *
      * @param {string} sessionId session id.
      * @param {object} options options.
      * @param {AbortSignal} options.signal cancellation.
+     * @param {number} [options.maxMessages] opening window budget.
+     * @param {{minMessages: number, minTurns: number}} [options.turnWindow] stop the window at a turn start.
      * @returns {AsyncIterable<object>} frames.
      */
-    async *follow(sessionId, { signal }) {
+    async *follow(sessionId, { signal, maxMessages, turnWindow }) {
       // stream() resolves to an AsyncIterable, so yield through it rather than
       // handing the promise back to a for-await consumer.
       const iterable = await gateway.stream({
@@ -1691,6 +1701,8 @@ export function createDshHost({ ctx, logger = console }) {
           request: {
             address: { kind: 'session', sessionId },
             assistantStream: true,
+            ...(Number.isSafeInteger(maxMessages) && maxMessages > 0 ? { maxMessages } : {}),
+            ...(turnWindow === undefined ? {} : { turnWindow }),
           },
         },
       })

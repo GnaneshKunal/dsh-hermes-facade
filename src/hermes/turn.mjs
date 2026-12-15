@@ -49,7 +49,7 @@ function jsonOf(data) {
  * @param {string} sessionId session id.
  * @returns {Promise<object>} info fields without `running`.
  */
-async function infoPayload(backend, sessionId) {
+export async function infoPayload(backend, sessionId) {
   // The Files/Git entries appear only when the host names a local backend.
   const info = { session_id: sessionId, terminal_backend: TERMINAL_BACKEND }
   try {
@@ -91,6 +91,10 @@ async function infoPayload(backend, sessionId) {
  * @param {object} options.backend facade client.
  * @param {object} options.hub event hub.
  * @param {Function} options.requestClient reverse-request sender.
+ * @param {(sessionId: string) => string} [options.resolveBackendSession] client id -> DSH id.
+ * @param {(sessionId: string) => void} [options.onSettled] called when a turn settles.
+ * @param {(sessionId: string) => boolean} [options.externalBusy] whether a turn
+ *   another client started is running on the session, so a prompt must wait.
  * @param {object} [options.logger] logger.
  * @param {() => number} [options.now] epoch seconds.
  * @returns {object} runner.
@@ -101,6 +105,7 @@ export function createTurnRunner({
   requestClient,
   resolveBackendSession = id => id,
   onSettled,
+  externalBusy = () => false,
   logger = console,
   now = () => Math.floor(Date.now() / 1000),
 }) {
@@ -120,6 +125,16 @@ export function createTurnRunner({
    * epoch, and the client drops a previous epoch's notices on its own.
    */
   const compactionNotices = new Set()
+  /**
+   * How many turns this runner has started per client id. The foreign-turn
+   * follower (`foreign.mjs`) watches the same DSH session and must tell the
+   * phone's own turn from another client's; a turn is the runner's when it
+   * starts while the runner is starting or running one whose serial the
+   * follower has not claimed yet. A stale `active` entry left between DSH's
+   * `turn/end` and this pump's `finally` therefore cannot claim the next turn.
+   * @type {Map<string, number>}
+   */
+  const serials = new Map()
 
   /**
    * Republish one DSH compaction bracket as the host's compaction vocabulary.
@@ -203,7 +218,10 @@ export function createTurnRunner({
       throw new Error('text required')
     }
     if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('session_id required')
-    if (active.has(sessionId) || starting.has(sessionId)) {
+    if (active.has(sessionId) || starting.has(sessionId) || externalBusy(sessionId)) {
+      // A turn another client started counts too: chat/start would follow that
+      // turn's frames and end this prompt at its turn/end. `drain` starts the
+      // prompt once the follower sees DSH end the other turn.
       // A second chat/start would create a second stream, and two consumers of
       // the same session split its frames and publish two turn boundaries. Keep
       // the text and run it when the current turn settles. `starting` closes the
@@ -215,6 +233,7 @@ export function createTurnRunner({
       return { status: 'queued', session_id: sessionId, turn_isolation: null }
     }
     starting.add(sessionId)
+    serials.set(sessionId, (serials.get(sessionId) ?? 0) + 1)
     try {
       const backendSessionId = resolveBackendSession(sessionId)
       const started = await backend.call('POST', '/api/chat/start', {
@@ -493,6 +512,37 @@ export function createTurnRunner({
   }
 
   /**
+   * The serial of the latest turn this runner started for a client id.
+   * @param {string} sessionId client id.
+   * @returns {number} serial, 0 before the first.
+   */
+  function serialOf(sessionId) {
+    return serials.get(sessionId) ?? 0
+  }
+
+  /**
+   * Start the oldest prompt queued behind a turn this runner does not own.
+   *
+   * A prompt sent while another client's turn runs is queued (see `start`);
+   * the foreign-turn follower calls this when DSH ends that turn.
+   *
+   * @param {string} sessionId client id.
+   * @returns {void}
+   */
+  function drain(sessionId) {
+    if (active.has(sessionId) || starting.has(sessionId)) return
+    const pending = queued.get(sessionId)
+    const next = pending?.shift()
+    if (pending !== undefined && pending.length === 0) queued.delete(sessionId)
+    if (next === undefined) return
+    setTimeout(() => {
+      start({ sessionId, text: next.text, images: next.images }).catch(error => {
+        logger.warn?.('hermes-gateway: queued prompt failed: ' + String(error?.message ?? error))
+      })
+    }, 0)
+  }
+
+  /**
    * Stop every running turn (plugin dispose).
    * @returns {void}
    */
@@ -503,5 +553,17 @@ export function createTurnRunner({
     active.clear()
   }
 
-  return { start, interrupt, steer, isRunning, isStarting, dispose, active, starting }
+  return {
+    start,
+    interrupt,
+    steer,
+    isRunning,
+    isStarting,
+    serialOf,
+    drain,
+    publishCompaction,
+    dispose,
+    active,
+    starting,
+  }
 }
