@@ -2724,6 +2724,33 @@ test('Memory saves honour overwrite:false', async () => {
   }
 })
 
+test('the 24-hour Usage window passes days=1 to every read', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const seen = []
+    const usageReport = harness.host.usageReport.bind(harness.host)
+    harness.host.usageReport = async days => { seen.push(days); return usageReport(days) }
+    const usage = await api(harness.base, '/api/analytics/usage?days=1&profile=default', { cookie })
+    assert.equal(usage.status, 200)
+    assert.equal(usage.json.period_days, 1)
+    const models = await api(harness.base, '/api/analytics/models?days=1&profile=default', { cookie })
+    assert.equal(models.json.period_days, 1)
+    assert.deepEqual(seen, [1, 1])
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const counts = await socket.call('insights.get', { days: 1, profile: 'default' })
+      assert.deepEqual(counts.result, { messages: 0 })
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('the Usage screen reads token analytics and the message count', async () => {
   const harness = await boot()
   try {

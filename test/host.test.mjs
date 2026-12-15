@@ -971,7 +971,8 @@ test('usage stays token-only when dsh-cost-meter is absent', async () => {
 test('usage includes subagent sessions, excludes the window and attributes last-prompt days', async () => {
   const now = Date.now()
   const old = now - 40 * 86400000
-  const promptAt = Date.parse('2026-11-01T12:00:00Z')
+  const localDay = date => String(date.getFullYear()) + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0')
+  const promptAt = now - 3 * 86400000
   const { host } = build({}, {
     updatedAt: now,
     extraRows: [
@@ -997,8 +998,8 @@ test('usage includes subagent sessions, excludes the window and attributes last-
   assert.deepEqual(report.usage.totals, {
     total_input: 310, total_output: 151, total_cache_read: 30, total_sessions: 3,
   })
-  assert.deepEqual(report.usage.daily.map(row => row.day), ['2026-11-01', new Date(now).toISOString().slice(0, 10)])
-  const promptDay = report.usage.daily.find(row => row.day === '2026-11-01')
+  assert.deepEqual(report.usage.daily.map(row => row.day), [localDay(new Date(promptAt)), localDay(new Date(now))])
+  const promptDay = report.usage.daily.find(row => row.day === localDay(new Date(promptAt)))
   assert.equal(promptDay.input_tokens, 200)
   assert.equal(promptDay.output_tokens, 100)
   assert.equal(promptDay.cache_read_tokens, 20)
@@ -1009,6 +1010,59 @@ test('usage includes subagent sessions, excludes the window and attributes last-
   assert.equal(subModel.provider, 'p2')
   assert.equal(subModel.sessions, 1)
   assert.deepEqual(report.models.models.map(row => row.model).sort(), ['deepseek-v4-pro', 'sub-model'])
+})
+
+test('days=1 is a rolling 24 hours with host-local daily rows inside it', async () => {
+  const now = Date.now()
+  const localDay = date => String(date.getFullYear()) + '-' + String(date.getMonth() + 1).padStart(2, '0') + '-' + String(date.getDate()).padStart(2, '0')
+  const costStats = {
+    totals: { cost: 0.75 },
+    days: [{ date: localDay(new Date(now)), cost: 0.75 }],
+    models: [{ provider: 'deepseek-official', model: 'deepseek-v4-pro', cost: 0.75 }],
+  }
+  const { host, calls } = build({}, {
+    updatedAt: now,
+    costStats,
+    extraRows: [
+      // Prompted 23 hours ago: inside the window, on that prompt's local day.
+      {
+        sessionId: 'recent', updatedAt: now - 23 * 3600000, running: false,
+        projections: { values: {
+          tokenUsage: { uncachedInputTokens: 7, outputTokens: 3, cacheReadTokens: 0 },
+          sessionListMetadata: { lastPromptAt: now - 23 * 3600000 },
+        } },
+      },
+      // Last touched 25 hours ago: outside the rolling 24 hours.
+      {
+        sessionId: 'yesterday', updatedAt: now - 25 * 3600000, running: false,
+        projections: { values: { tokenUsage: { uncachedInputTokens: 900, outputTokens: 900, cacheReadTokens: 0 } } },
+      },
+      // Active now but last prompted three days ago (a long goal run): counted,
+      // and on the activity's day, never on a day before the window.
+      {
+        sessionId: 'goal', updatedAt: now, running: true,
+        projections: { values: {
+          tokenUsage: { uncachedInputTokens: 20, outputTokens: 2, cacheReadTokens: 0 },
+          sessionListMetadata: { lastPromptAt: now - 3 * 86400000 },
+        } },
+      },
+    ],
+  })
+  const report = await host.usageReport(1)
+  assert.equal(report.usage.period_days, 1)
+  assert.equal(report.models.period_days, 1)
+  assert.deepEqual(report.usage.totals, {
+    total_input: 127, total_output: 55, total_cache_read: 10, total_sessions: 3, total_estimated_cost: 0.75,
+  })
+  const window = new Set([localDay(new Date(now - 86400000)), localDay(new Date(now))])
+  assert.ok(report.usage.daily.length >= 1 && report.usage.daily.length <= 2)
+  for (const row of report.usage.daily) assert.ok(window.has(row.day), row.day + ' is outside the 24-hour window')
+  assert.equal(report.usage.daily.reduce((sum, row) => sum + row.input_tokens, 0), 127)
+  // Today's tokens and today's ledger cost share one host-local row.
+  assert.equal(report.usage.daily.find(row => row.day === localDay(new Date(now))).estimated_cost, 0.75)
+  const call = calls.find(entry => entry.namespace === 'costMeter' && entry.method === 'getBillingStatistics')
+  assert.equal(call.args.query.from, localDay(new Date(now - 86400000)))
+  assert.equal(call.args.query.to, localDay(new Date(now)))
 })
 
 test('usage in a window with no sessions is an honest empty state', async () => {

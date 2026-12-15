@@ -840,6 +840,9 @@ export function createDshHost({ ctx, logger = console }) {
      * dsh-cost-meter's billing statistics for the same window, or null when the
      * plugin is absent or refuses. `getBillingStatistics` walks the retained
      * ledger (not the 90-record state history), and the ledger's amounts are USD.
+     * The ledger resolves whole host-local days only, so a rolling window costs
+     * every day it touches: `days=1` (Hermex's "24 hours") is yesterday and
+     * today, an upper bound rather than an exact 24-hour cost.
      * @param {number} days window size, clamped to 1-365.
      * @returns {Promise<object|null>} billing statistics.
      */
@@ -879,8 +882,15 @@ export function createDshHost({ ctx, logger = console }) {
         input += rowInput
         output += rowOutput
         cacheRead += rowCache
-        const at = Number(values.sessionListMetadata?.lastPromptAt ?? row.updatedAt)
-        const day = new Date(Number.isFinite(at) ? at : Date.now()).toISOString().slice(0, 10)
+        // A session's tokens land on its last prompt's day when that prompt is
+        // inside the window; a session counted only for later activity (a goal
+        // round, a tool still running) lands on that activity's day instead, so
+        // no daily row falls before the window (Hermex's `days=1` is a rolling
+        // 24 hours, #1690). Days are host-local, the calendar dsh-cost-meter
+        // keys its ledger by, so a day's tokens and cost share one row.
+        const promptAt = Number(values.sessionListMetadata?.lastPromptAt)
+        const at = Number.isFinite(promptAt) && promptAt >= cutoff ? promptAt : Number(row.updatedAt)
+        const day = localDayKey(new Date(Number.isFinite(at) ? at : Date.now()))
         const dayRow = daily.get(day) ?? { day, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, sessions: 0 }
         dayRow.input_tokens += rowInput
         dayRow.output_tokens += rowOutput
