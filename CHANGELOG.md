@@ -59,6 +59,26 @@ the v2.5.0 client sources.
 
 ### Added
 
+- **An open chat shows a turn another client starts (Hermex #1881).** A
+  prompt sent from the DSH web UI, the CLI or another phone on the same
+  session now streams into a Hermex chat that has it open: `message.start`
+  with a `turn_id` once DSH appends the prompt, the reply, then
+  `message.complete` and `session.info {running:false}` when DSH ends the
+  turn. A resumed or created chat's session is followed through DSH's
+  `session/follow` (`src/hermes/foreign.mjs`, at most 4 recent chats per
+  socket); the phone's own turns are never shown twice, a chat opened
+  mid-turn adopts the running turn, Stop cancels it in DSH, and a prompt sent
+  during it waits for it.
+- **Stop a running Task (Hermex #1872).** Task rows carry `live_execution`,
+  and `POST /api/cron/jobs/{id}/cancel` cancels the running run's DSH session
+  turn while keeping the schedule; the row then shows `last_status:
+  "cancelled"` with DSH's cause. A Task that runs in a shared chat session is
+  refused (cancelling would stop that chat's own turn). `catch_up: false`
+  is refused with a reason: DSH always runs the latest missed occurrence once
+  after downtime, which is what `true` means.
+- **Settings -> Default Model shows the current pick.** `profiles.describe`
+  carries `model.default` / `model.provider` from DSH's catalog default.
+
 - **Tasks, Skills and project lanes refresh on their own (Hermex #1885).** The
   gateway broadcasts `cron.changed`, `skills.changed` and `projects.changed`
   in the process-wide shape `HermesChangeFeed` matches on `params.type`
@@ -107,6 +127,10 @@ the v2.5.0 client sources.
 
 ### Fixed
 
+- **The 24-hour Usage window (Hermex #1690) stays inside it.** `days=1`
+  no longer puts a session on a day row before the window, and token rows use
+  the host's local days, as the cost rows do. The cost meter keeps whole
+  days, so a `days=1` cost still covers yesterday and today.
 - **Create PR never pushes onto the default branch.** A topic branch made with
   `git switch -c topic origin/main` tracks `main`; create-pr now pushes
   `<branch>:<branch>` (with `-u` when the upstream differs) and passes
