@@ -456,6 +456,19 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
       const projection = record?.projections?.values?.modelSelection
       return projection?.lastUsed ?? undefined
     },
+    /** Built-in MCP servers, for the /api/mcp/servers routes. */
+    mcpState: { docs: { transport: 'http', url: 'https://docs.example/mcp', enabled: true } },
+    async mcpServers() {
+      return { servers: Object.entries(this.mcpState).map(([name, entry]) => ({ name, status: entry.enabled ? 'connected' : 'disabled', ...entry })) }
+    },
+    async setMcpServerEnabled(name, enabled) {
+      if (this.mcpState[name] === undefined) return { ok: false, status: 409, reason: 'The server ' + name + ' comes from a plugin: switch it with its plugin.' }
+      this.mcpState[name].enabled = enabled
+      return { ok: true }
+    },
+    async probeMcpServer(name) {
+      return this.mcpState[name] === undefined ? { ok: false, tools: [], error: 'unknown server' } : { ok: true, tools: [{ name: 'search' }] }
+    },
     /** Default-model writes, for the profiles.configure test. */
     defaultModelWrites: [],
     async setDefaultModel({ model, provider }) {

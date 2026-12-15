@@ -41,6 +41,14 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
     shows too.
   - **`clarify.respond`** (a question answered from a notification or after a
     reconnect) resolves the open request like `clarify.lock`.
+  - **MCP servers (Redde's Settings → Agent → Gateway), built-in only.**
+    `GET /api/mcp/servers` lists DSH's built-in MCP manager
+    (`@deepseek-ai/dsh-mcp-manager`): names and live status from its `watch`
+    stream, transport and URL/command from its settings entry (no env or
+    headers). `PUT …/{name}/enabled` sets that one path through
+    `settings/mutate`, revision-checked; a plugin-registered server is refused
+    (409). `POST …/{name}/test` runs the manager's probe. Servers owned by a
+    separate MCP plugin are not listed.
   - **Tasks blueprints and toolsets.** `GET /api/cron/blueprints` and
     `GET /api/tools/toolsets` answer empty lists instead of 404; their writes
     are refused with a reason.

@@ -1564,6 +1564,26 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       sendJson(res, 400, { detail: 'DeepSeek Harness has no task blueprints' })
       return
     }
+    // Redde's Settings -> Agent -> Gateway: DSH's built-in MCP manager only.
+    if (path === '/api/mcp/servers' || path.startsWith('/api/mcp/servers/')) {
+      if (typeof host?.mcpServers !== 'function') { sendJson(res, 404, { detail: 'MCP servers are not available on this host' }); return }
+      if (method === 'GET' && path === '/api/mcp/servers') { sendJson(res, 200, await host.mcpServers()); return }
+      const mcpMatch = /^\/api\/mcp\/servers\/([^/]+)\/(enabled|test)$/.exec(path)
+      if (mcpMatch !== null) {
+        const name = decodeURIComponent(mcpMatch[1])
+        if (mcpMatch[2] === 'enabled' && method === 'PUT') {
+          const body = await readJson(req)
+          if (typeof body?.enabled !== 'boolean') { sendJson(res, 400, { detail: 'enabled must be true or false' }); return }
+          const outcome = await host.setMcpServerEnabled(name, body.enabled)
+          if (outcome.ok !== true) { sendJson(res, outcome.status ?? 400, { detail: outcome.reason }); return }
+          sendJson(res, 200, { ok: true, name, enabled: body.enabled })
+          return
+        }
+        if (mcpMatch[2] === 'test' && method === 'POST') { sendJson(res, 200, await host.probeMcpServer(name)); return }
+      }
+      sendJson(res, 404, { detail: 'Not found' })
+      return
+    }
     if (path === '/api/tools/toolsets' && method === 'GET') { sendJson(res, 200, []); return }
     if (path.startsWith('/api/tools/toolsets/')) {
       sendJson(res, 400, { detail: 'DeepSeek Harness has no toolsets to switch' })

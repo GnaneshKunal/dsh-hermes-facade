@@ -103,6 +103,8 @@ function build(existingWorkspaces = {}, options = {}) {
         }
       }
       if (request.namespace === 'settings' && request.method === 'update') return { ns: request.args?.ns }
+      if (request.namespace === 'settings' && request.method === 'mutate') return { ns: request.args?.ns }
+      if (request.namespace === 'mcpManager' && request.method === 'probe') return options.mcpProbe
       if (request.method === 'modelCatalog') {
         if (options.catalogAt === 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
         return options.catalog ?? defaultCatalog()
@@ -190,6 +192,11 @@ function build(existingWorkspaces = {}, options = {}) {
         && request.args?.request?.address?.kind === 'session'
         && request.args?.request?.address?.sessionId === 'sub-1') {
         throw new Error('subagent Sessions require their durable parent address')
+      }
+      if (request.namespace === 'mcpManager' && request.method === 'watch') {
+        if (options.mcpMissing === true) return Promise.reject(Object.assign(new Error('no mcpManager'), { code: 'gateway/service-unavailable' }))
+        const views = options.mcpViews ?? []
+        return Promise.resolve((async function* watch() { yield views })())
       }
       if (request.namespace === 'workspace' && request.method === 'follow') {
         const items = Object.entries(existingWorkspaces).map(([path, workspaceId]) => ({
@@ -1337,4 +1344,64 @@ test('setDefaultModel refuses an unknown model, a read-only profile and a missin
   for (const { calls } of [unknown, readOnly, missing]) {
     assert.equal(calls.some(call => call.namespace === 'settings' && call.method === 'update'), false)
   }
+})
+
+const MCP_SETTINGS = {
+  writable: true,
+  hasDocument: true,
+  namespaces: [{
+    ns: 'mcp-manager',
+    revision: 4,
+    value: {
+      servers: {
+        github: { transport: 'stdio', command: 'npx', args: ['-y', 'server-github'], env: { GITHUB_TOKEN: '***' } },
+        docs: { transport: 'streamable-http', url: 'https://docs.example/mcp', enabled: false },
+      },
+    },
+  }],
+}
+
+test('mcpServers lists built-in servers with status, transport and plugin-registered rows', async () => {
+  const { host } = build({}, {
+    settingsDescribe: MCP_SETTINGS,
+    mcpViews: [
+      { name: 'github', configured: true, status: { state: 'connected' } },
+      { name: 'docs', configured: true, status: { state: 'disabled' } },
+      { name: 'from-plugin', configured: true, status: { state: 'connected' } },
+      { name: 'removed', configured: false, status: { state: 'failed', reason: 'cleanup' } },
+    ],
+  })
+  const { servers } = await host.mcpServers()
+  assert.deepEqual(servers, [
+    { name: 'github', status: 'connected', transport: 'stdio', enabled: true, command: 'npx', args: ['-y', 'server-github'] },
+    { name: 'docs', status: 'disabled', transport: 'http', enabled: false, url: 'https://docs.example/mcp' },
+    { name: 'from-plugin', status: 'connected', enabled: true, plugin: 'plugin' },
+  ])
+  // No env, headers or other secret-bearing field reaches the phone.
+  assert.equal(JSON.stringify(servers).includes('GITHUB_TOKEN'), false)
+  const missing = build({}, { mcpMissing: true })
+  assert.deepEqual(await missing.host.mcpServers(), { servers: [] })
+})
+
+test('setMcpServerEnabled sets one path through settings/mutate and refuses plugin servers', async () => {
+  const { host, calls } = build({}, { settingsDescribe: MCP_SETTINGS })
+  assert.deepEqual(await host.setMcpServerEnabled('docs', true), { ok: true })
+  const mutate = calls.find(call => call.namespace === 'settings' && call.method === 'mutate')
+  assert.deepEqual(mutate.args, { ns: 'mcp-manager', ops: [{ op: 'set', path: ['servers', 'docs', 'enabled'], value: true }], expectedRevision: 4 })
+  const plugin = await host.setMcpServerEnabled('from-plugin', false)
+  assert.equal(plugin.ok, false)
+  assert.equal(plugin.status, 409)
+  const none = build({}, { settingsDescribe: { writable: true, namespaces: [] } })
+  assert.equal((await none.host.setMcpServerEnabled('docs', true)).status, 404)
+  const readOnly = build({}, { settingsDescribe: { ...MCP_SETTINGS, writable: false } })
+  assert.equal((await readOnly.host.setMcpServerEnabled('docs', true)).status, 409)
+  assert.equal(calls.filter(call => call.method === 'mutate').length, 1)
+})
+
+test('probeMcpServer maps the probe result to Redde\'s test reply', async () => {
+  const ok = build({}, { mcpProbe: { ok: true, toolNames: ['search', 'fetch'], truncated: false } })
+  assert.deepEqual(await ok.host.probeMcpServer('docs'), { ok: true, tools: [{ name: 'search' }, { name: 'fetch' }] })
+  assert.deepEqual(ok.calls.find(call => call.method === 'probe').args, { name: 'docs' })
+  const failed = build({}, { mcpProbe: { ok: false, stage: 'connect', message: 'ECONNREFUSED', durationMs: 12 } })
+  assert.deepEqual(await failed.host.probeMcpServer('docs'), { ok: false, tools: [], error: 'ECONNREFUSED' })
 })

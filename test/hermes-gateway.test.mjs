@@ -1022,6 +1022,30 @@ test('blueprints and toolsets answer empty, and their writes are refused', async
   }
 })
 
+test('MCP servers: list, switch and test through the host, behind auth', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const list = await api(harness.base, '/api/mcp/servers', { cookie })
+    assert.equal(list.status, 200)
+    assert.equal(list.json.servers[0].name, 'docs')
+    const off = await api(harness.base, '/api/mcp/servers/docs/enabled', { method: 'PUT', cookie, body: { enabled: false } })
+    assert.equal(off.status, 200)
+    assert.equal((await api(harness.base, '/api/mcp/servers', { cookie })).json.servers[0].enabled, false)
+    const bad = await api(harness.base, '/api/mcp/servers/docs/enabled', { method: 'PUT', cookie, body: { enabled: 'no' } })
+    assert.equal(bad.status, 400)
+    const plugin = await api(harness.base, '/api/mcp/servers/from-plugin/enabled', { method: 'PUT', cookie, body: { enabled: false } })
+    assert.equal(plugin.status, 409)
+    const probe = await api(harness.base, '/api/mcp/servers/docs/test', { method: 'POST', cookie, body: {} })
+    assert.deepEqual(probe.json, { ok: true, tools: [{ name: 'search' }] })
+    assert.equal((await api(harness.base, '/api/mcp/servers/docs/other', { cookie })).status, 404)
+    assert.equal((await api(harness.base, '/api/mcp/servers')).status, 401)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('config.set applies a model and an effort and echoes the host fields', async () => {
   const harness = await boot()
   try {

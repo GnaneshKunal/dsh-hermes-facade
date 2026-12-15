@@ -291,6 +291,27 @@ export function createDshHost({ ctx, logger = console }) {
   }
 
   /**
+   * The built-in MCP manager's settings form: its profile entry id, revision,
+   * whether the profile takes writes, and its configured `servers` map.
+   * Web/Desktop profiles mount the manager as `mcp-manager`; the package docs
+   * use `mcp`.
+   * @returns {Promise<{ns: string, revision: number|undefined, writable: boolean, servers: object}|undefined>} form.
+   */
+  async function mcpSettingsForm() {
+    const described = await invoke('settings', 'describe', {})
+    const namespaces = Array.isArray(described?.namespaces) ? described.namespaces : []
+    const view = namespaces.find(entry => entry?.ns === 'mcp-manager') ?? namespaces.find(entry => entry?.ns === 'mcp')
+    if (view === undefined) return undefined
+    const servers = view.value?.servers
+    return {
+      ns: view.ns,
+      revision: Number.isSafeInteger(view.revision) ? view.revision : undefined,
+      writable: described?.writable !== false,
+      servers: servers !== null && typeof servers === 'object' && !Array.isArray(servers) ? servers : {},
+    }
+  }
+
+  /**
    * DSH's plugin bundles, through the pluginManager Remote.
    *
    * The Remote is declared to return BundleInfo[]; a reply that is not a list is
@@ -1191,6 +1212,89 @@ export function createDshHost({ ctx, logger = console }) {
         model: acceptedModel,
         ...(acceptedEffort === undefined ? {} : { reasoningEffort: acceptedEffort }),
       }
+    },
+
+    /**
+     * DSH's built-in MCP servers (`@deepseek-ai/dsh-mcp-manager`), as Redde's
+     * Settings -> Agent -> Gateway lists them. Names and live status come from
+     * the manager's `watch` stream (its first emission is the current list);
+     * transport and endpoint come from the manager's settings entry. A server a
+     * plugin registers has no settings entry: it is listed with `plugin` set,
+     * because it switches with its plugin, not here.
+     * @returns {Promise<{servers: Array<object>}>} rows, empty when the manager is absent.
+     */
+    async mcpServers() {
+      const controller = new AbortController()
+      let views
+      try {
+        const iterable = await gateway.stream({ namespace: 'mcpManager', method: 'watch', peer, signal: controller.signal, args: {} })
+        const iterator = iterable[Symbol.asyncIterator]()
+        const first = await iterator.next()
+        await iterator.return?.()
+        const value = first.done ? undefined : first.value
+        views = Array.isArray(value) ? value : (Array.isArray(value?.value) ? value.value : [])
+      } catch (error) {
+        if (PLUGIN_SERVICE_MISSING_CODES.has(String(error?.code ?? ''))) return { servers: [] }
+        throw error
+      } finally {
+        controller.abort()
+      }
+      const form = await mcpSettingsForm()
+      const configured = form?.servers ?? {}
+      return {
+        servers: views.filter(view => typeof view?.name === 'string' && view.configured !== false).map(view => {
+          const entry = configured[view.name]
+          const state = String(view.status?.state ?? '')
+          const row = { name: view.name, status: state }
+          if (entry === undefined) return { ...row, enabled: state !== 'disabled', plugin: 'plugin' }
+          const transport = entry.transport === 'stdio' ? 'stdio' : 'http'
+          return {
+            ...row,
+            transport,
+            enabled: entry.enabled !== false,
+            ...(transport === 'stdio'
+              ? { command: String(entry.command ?? ''), args: Array.isArray(entry.args) ? entry.args.map(String) : [] }
+              : { url: String(entry.url ?? '') }),
+          }
+        }),
+      }
+    },
+
+    /**
+     * Switch one configured built-in MCP server on or off. One path edit
+     * (`servers.<name>.enabled`) through settings/mutate, revision-checked, so
+     * no other field and no redacted secret is rewritten.
+     * @param {string} name server key.
+     * @param {boolean} enabled wanted state.
+     * @returns {Promise<{ok: true}|{ok: false, status: number, reason: string}>} outcome.
+     */
+    async setMcpServerEnabled(name, enabled) {
+      const form = await mcpSettingsForm()
+      if (form === undefined) return { ok: false, status: 404, reason: 'DeepSeek Harness has no built-in MCP manager.' }
+      if (form.writable === false) return { ok: false, status: 409, reason: 'This DeepSeek Harness profile is read-only.' }
+      if (form.servers[name] === undefined) {
+        return { ok: false, status: 409, reason: 'The server ' + name + ' comes from a plugin: switch it with its plugin.' }
+      }
+      await invoke('settings', 'mutate', {
+        ns: form.ns,
+        ops: [{ op: 'set', path: ['servers', name, 'enabled'], value: enabled === true }],
+        expectedRevision: form.revision,
+      })
+      return { ok: true }
+    },
+
+    /**
+     * Test one built-in MCP server: connect, list its tools, close, without
+     * touching the live instance (a disabled entry can be tested).
+     * @param {string} name server key.
+     * @returns {Promise<{ok: boolean, tools: Array<{name: string}>, error?: string}>} outcome.
+     */
+    async probeMcpServer(name) {
+      const result = await invoke('mcpManager', 'probe', { name })
+      if (result?.ok === true) {
+        return { ok: true, tools: (Array.isArray(result.toolNames) ? result.toolNames : []).map(tool => ({ name: String(tool) })) }
+      }
+      return { ok: false, tools: [], error: String(result?.message ?? 'The server did not answer.') }
     },
 
     /**
