@@ -945,7 +945,7 @@ test('projects.project_sessions returns the project with its sessions in one lan
 
 // Redde-only methods: Make Default, slash commands, the slash completion and
 // a clarify answered by method call.
-test('profiles.configure, slash.exec, complete.slash and clarify.respond answer as Redde expects', async () => {
+test('profiles.configure, slash.exec, complete.slash and clarify.respond answer as Redde and Hermex expect', async () => {
   const harness = await boot()
   try {
     const cookie = await signIn(harness.base, harness.password)
@@ -962,8 +962,25 @@ test('profiles.configure, slash.exec, complete.slash and clarify.respond answer 
       assert.deepEqual(soul.result.applied, { soul: false, toolsets: false })
       assert.equal(harness.host.defaultModelWrites.length, 1)
 
-      const slash = await socket.call('slash.exec', { session_id: 'sess-mock', command: 'goal status' })
-      assert.equal(slash.error.code, 4018)
+      // slash.exec runs the line through the host, as command.dispatch does:
+      // Hermex sends "/name args", Redde "name args".
+      const forwarded = []
+      harness.host.executeCommand = async input => {
+        forwarded.push(input)
+        return { commandId: 'cmd-1', result: { kind: 'success', text: 'ran ' + input.line } }
+      }
+      const fromRedde = await socket.call('slash.exec', { session_id: 'sess-mock', command: 'compact now' })
+      assert.deepEqual(fromRedde.result, { type: 'exec', output: 'ran /compact now' })
+      const fromHermex = await socket.call('slash.exec', { session_id: 'sess-mock', command: '/goal ship it' })
+      assert.deepEqual(fromHermex.result, { type: 'exec', output: 'ran /goal ship it' })
+      const bareName = await socket.call('slash.exec', { session_id: 'sess-mock', command: '/help' })
+      assert.deepEqual(bareName.result, { type: 'exec', output: 'ran /help' })
+      assert.deepEqual(forwarded.map(entry => entry.line), ['/compact now', '/goal ship it', '/help'])
+      assert.equal((await socket.call('slash.exec', { session_id: 'sess-mock', command: '/' })).error.code, -32602)
+      assert.equal((await socket.call('slash.exec', { command: '/help' })).error.code, -32602)
+      harness.host.executeCommand = async () => ({ commandId: 'cmd-2', result: { kind: 'error', text: 'Unknown command' } })
+      const refused = await socket.call('slash.exec', { session_id: 'sess-mock', command: '/nope' })
+      assert.equal(refused.error.code, -32000)
 
       const completion = await socket.call('complete.slash', { text: '/go' })
       assert.equal(completion.result.replace_from, 1)

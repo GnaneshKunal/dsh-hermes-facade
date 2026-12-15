@@ -27,15 +27,18 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
     for any other profile.
   - **Projects.** `projects.project_sessions` (opening a project) answered
     -32601. It now returns the workspace with its sessions in one `main` lane.
-  - **Make default.** `profiles.configure` with a model writes DSH's
+  - **Make default (Redde's model picker, Hermex's Settings → Default
+    Model).** `profiles.configure` with a model writes DSH's
     deployment default (the `agent-default-model` entry, through
     `settings/update` with its revision), carrying the reasoning effort over.
     Personality, description, toolsets and bot settings report
     `applied: false`; any profile but `default` is refused (4001).
-  - **Slash commands.** `slash.exec` answered -32601, so every `/command`
-    failed. It now answers 4018, Hermes's "use command.dispatch", and Redde
-    runs the command there. `complete.slash` serves the `/` completion from
-    the command catalogue.
+  - **Slash commands (Redde and Hermex).** `slash.exec` answered -32601, so
+    a typed `/command` failed in both apps (Hermex showed "method not found").
+    It now runs the line through the host's command execution, the same path
+    as `command.dispatch` (`/goal` keeps its translation). `complete.slash`
+    serves the `/` completion from the command catalogue, which Hermex now
+    shows too.
   - **`clarify.respond`** (a question answered from a notification or after a
     reconnect) resolves the open request like `clarify.lock`.
   - **Tasks blueprints and toolsets.** `GET /api/cron/blueprints` and

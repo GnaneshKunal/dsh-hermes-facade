@@ -209,6 +209,44 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
   let defaultsCache
 
   /**
+   * Run one slash command through the host's command execution.
+   * Shared by command.dispatch and slash.exec.
+   * @param {string} sessionId session id (a draft id resolves to its promoted id).
+   * @param {string} name command name without its slash.
+   * @param {string} argument text after the name.
+   * @returns {Promise<{type: string, output: string}>} the exec reply.
+   */
+  async function runCommand(sessionId, name, argument) {
+    if (typeof host?.executeCommand !== 'function') {
+      // A host without the command service refuses every dispatch instead of
+      // pretending one ran; the phone shows this message.
+      throw rpcError(-32000, 'Command dispatch is not available on this host')
+    }
+    // The host's parser owns the grammar, so only the wire vocabulary is
+    // translated: an objective travels as written.
+    let line = '/' + name + (argument.length > 0 ? ' ' + argument : '')
+    if (name === 'goal') {
+      const translated = goalLineOf(argument)
+      if (translated.refusal !== undefined) throw rpcError(-32000, translated.refusal)
+      line = translated.line
+    }
+    // DSH knows a promoted draft only by its promoted id.
+    const execution = await host.executeCommand({ sessionId: sessions.resolve(sessionId), line })
+    if (execution === undefined) throw rpcError(-32000, 'Unknown command: /' + name)
+    const text = typeof execution.result?.text === 'string' ? execution.result.text : ''
+    // A command the host refused is a refusal. Answering "exec" would show
+    // the refusal in the transcript as if it had succeeded.
+    if (execution.result.kind === 'error') throw rpcError(-32000, text.length > 0 ? text : 'The command was refused.')
+    // A goal command changed (or reported) the goal; push the current
+    // snapshot so the open goal menu updates without a reconnect.
+    if (name === 'goal') await publishGoalControl(sessionId)
+    // DSH's command handlers and their domain own the next physical action:
+    // /goal creates the goal and the goal round driver continues it, so the
+    // phone must not also submit a kickoff prompt ("send").
+    return { type: 'exec', output: text }
+  }
+
+  /**
    * Fetch one session detail, or throw the host's not-found.
    * @param {string} sessionId session id.
    * @returns {Promise<object>} detail.
@@ -615,11 +653,6 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         const resolved = requests.resolve(requestId, { answer: String(p.answer ?? '') }, 'resolved')
         return { status: resolved ? 'ok' : 'expired' }
       }
-      case 'slash.exec':
-        // Hermes's own slash worker. DSH runs commands through the host command
-        // service, which command.dispatch drives; 4018 is Hermes's "use
-        // command.dispatch" answer, and Redde retries there on it.
-        throw rpcError(4018, 'Run this command through command.dispatch')
       case 'complete.slash': {
         // Redde's composer completion for a draft starting with "/": the same
         // catalogue commands.catalog serves, matched on the command name.
@@ -638,7 +671,8 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         return { items, replace_from: 1 }
       }
       case 'profiles.configure': {
-        // Redde's "Make default" (model picker) and Edit Bot for the main agent.
+        // Redde's "Make default" (model picker), Hermex's Settings -> Default
+        // Model, and either app's Edit Bot for the main agent.
         // DSH has one profile; its model is the deployment default
         // (`agent-default-model`). Nothing else here maps onto DSH, so every
         // other section reports applied:false instead of pretending it was kept.
@@ -657,6 +691,8 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (p.description !== undefined) applied.description = false
         if (p.enabled_toolsets !== undefined) applied.toolsets = false
         if (p.ui_meta !== undefined) applied.ui_meta = false
+        if (p.disabled_skills !== undefined) applied.skills = false
+        if (p.enabled_mcp_servers !== undefined) applied.mcp_servers = false
         return { ok: true, name, applied }
       }
       case 'clarify.lock': {
@@ -691,39 +727,24 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       case 'command.dispatch': {
         // Hermex drives its /goal controls (and skill dispatch) through this
         // call. The host owns the command grammar and the domain state behind
-        // it; only the webui's goal vocabulary is translated below.
+        // it; only the webui's goal vocabulary is translated in runCommand.
         const name = typeof params.name === 'string' ? params.name.trim().replace(/^\/+/, '') : ''
         if (name.length === 0 || /\s/.test(name)) throw rpcError(-32602, 'command.dispatch needs a command name')
         const sessionId = typeof params.session_id === 'string' && params.session_id.length > 0 ? params.session_id : undefined
         if (sessionId === undefined) throw rpcError(-32602, 'command.dispatch needs a session_id')
-        if (typeof host?.executeCommand !== 'function') {
-          // A host without the command service refuses every dispatch instead of
-          // pretending one ran; the phone shows this message.
-          throw rpcError(-32000, 'Command dispatch is not available on this host')
-        }
-        const argument = typeof params.arg === 'string' ? params.arg : ''
-        // The host's parser owns the grammar, so only the wire vocabulary is
-        // translated: an objective travels as written.
-        let line = '/' + name + (argument.length > 0 ? ' ' + argument : '')
-        if (name === 'goal') {
-          const translated = goalLineOf(argument)
-          if (translated.refusal !== undefined) throw rpcError(-32000, translated.refusal)
-          line = translated.line
-        }
-        // DSH knows a promoted draft only by its promoted id.
-        const execution = await host.executeCommand({ sessionId: sessions.resolve(sessionId), line })
-        if (execution === undefined) throw rpcError(-32000, 'Unknown command: /' + name)
-        const text = typeof execution.result?.text === 'string' ? execution.result.text : ''
-        // A command the host refused is a refusal. Answering "exec" would show
-        // the refusal in the transcript as if it had succeeded.
-        if (execution.result.kind === 'error') throw rpcError(-32000, text.length > 0 ? text : 'The command was refused.')
-        // A goal command changed (or reported) the goal; push the current
-        // snapshot so the open goal menu updates without a reconnect.
-        if (name === 'goal') await publishGoalControl(sessionId)
-        // DSH's command handlers and their domain own the next physical action:
-        // /goal creates the goal and the goal round driver continues it, so the
-        // phone must not also submit a kickoff prompt ("send").
-        return { type: 'exec', output: text }
+        return runCommand(sessionId, name, typeof params.arg === 'string' ? params.arg : '')
+      }
+      case 'slash.exec': {
+        // A typed slash line: Hermex sends "/hello world", Redde "hello world".
+        // Hermes runs it in its slash worker; here it is the same host command
+        // execution command.dispatch uses, so both apps' /commands run.
+        const line = typeof params.command === 'string' ? params.command.trim().replace(/^\/+/, '') : ''
+        const space = line.search(/\s/)
+        const name = space < 0 ? line : line.slice(0, space)
+        if (name.length === 0) throw rpcError(-32602, 'slash.exec needs a command')
+        const sessionId = typeof params.session_id === 'string' && params.session_id.length > 0 ? params.session_id : undefined
+        if (sessionId === undefined) throw rpcError(-32602, 'slash.exec needs a session_id')
+        return runCommand(sessionId, name, space < 0 ? '' : line.slice(space + 1).trim())
       }
       case 'session.compress': {
         // Hermex's /compress (and its /compact alias) on a Hermes chat. DSH has
