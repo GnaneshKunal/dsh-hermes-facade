@@ -443,8 +443,20 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         return { ok: true, server_requests: true }
       case 'profiles.list':
         return profilesListBody()
-      case 'profiles.describe':
-        return profileRow()
+      case 'profiles.describe': {
+        // Hermex's Default Model page (#1685, `HermesDefaultModelView.swift`)
+        // reads the Profile's model as `model.default` + `model.provider`
+        // (`BotProfileEditor.swift:25`). DSH's Profile model is the deployment
+        // default the catalog reports; profiles.configure below writes it.
+        const requested = typeof p.name === 'string' && p.name.length > 0 ? p.name : PROFILE_NAME
+        if (requested !== PROFILE_NAME) {
+          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + requested + '"')
+        }
+        const selection = typeof host?.models === 'function' ? (await host.models().catch(() => ({})))?.default : undefined
+        const pinned = typeof selection?.model === 'string' && selection.model.length > 0
+          && typeof selection?.provider === 'string' && selection.provider.length > 0
+        return { ...profileRow(), ...(pinned ? { model: { default: selection.model, provider: selection.provider } } : {}) }
+      }
       case 'insights.get':
         // DSH exposes no message count; the Usage screen marks its Messages total
         // approximate, and 0 is the honest value rather than a fabricated count.

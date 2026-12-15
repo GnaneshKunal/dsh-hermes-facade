@@ -4496,3 +4496,23 @@ test('openTurnOf reads the turnBoundary projection, then the records, then the a
   assert.deepEqual(openTurnOf({ records: [], assistantStream: { revision: 1, activeAttempt: { turn: 6 } } }), { turn: 6, time: undefined })
   assert.equal(openTurnOf({ records: [] }), null)
 })
+
+test('profiles.describe carries the default model Hermex Settings shows', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const described = await socket.call('profiles.describe', { name: 'default' })
+      assert.equal(described.error, undefined)
+      const catalog = await harness.host.models()
+      assert.deepEqual(described.result.model, { default: catalog.default.model, provider: catalog.default.provider })
+      assert.equal((await socket.call('profiles.describe', { name: 'work' })).error.code, 4001)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
