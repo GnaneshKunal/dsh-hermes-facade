@@ -303,3 +303,5 @@ the rate-limit key and the prompt-concurrency guards landed in the bugfix pass; 
 Each item is verified the same way: unit/integration tests in `test/`, the standalone probe
 (`node scripts/standalone.mjs --port 9199 --gateway-port 9198`), then a phone check on the `:9121` entry. A claim in
 the matrix without a probe or a test is marked **UNVERIFIED** there rather than assumed.
+
+<!-- PR #55 create-pr smoke test; this PR will be closed unmerged. -->
