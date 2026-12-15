@@ -8,7 +8,7 @@ import test from 'node:test'
 import { createFacadeServer } from '../src/server.mjs'
 import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
-import { setupStatusOf } from '../src/hermes/methods.mjs'
+import { compressReplyOf, setupStatusOf } from '../src/hermes/methods.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
 import { installFakeGh } from './fake-gh.mjs'
 
@@ -3559,4 +3559,63 @@ test('setupStatusOf prefers routableProviders and falls back to non-empty groups
   assert.deepEqual(setupStatusOf({ groups: [{ id: 'a', models: [{ id: 'm' }] }] }), { provider_configured: true })
   assert.deepEqual(setupStatusOf(undefined), {})
   assert.deepEqual(setupStatusOf(null), {})
+})
+
+test('session.compress runs DSH /compact, brackets it with compacting/compacted, and maps the result', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const forwarded = []
+    let answer = { commandId: 'cmd-1', result: { kind: 'success', text: 'Compacted 12 history items (~4800 tokens).' } }
+    harness.host.executeCommand = async input => { forwarded.push(input); return answer }
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const reply = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'default' })
+      assert.equal(reply.error, undefined)
+      assert.deepEqual(reply.result, {
+        status: 'compressed',
+        removed: 12,
+        summary: { headline: 'Compacted 12 history items', token_line: '~4800 tokens condensed' },
+      })
+      assert.deepEqual(forwarded, [{ sessionId: 'sess-mock', line: '/compact' }])
+      const kinds = socket.frames
+        .filter(frame => frame.params?.type === 'status.update' && frame.params.session_id === 'sess-mock')
+        .map(frame => frame.params.payload.kind)
+      assert.deepEqual(kinds, ['compacting', 'compacted'])
+
+      // DSH's busy refusal (a turn or another compaction running) is shown as is.
+      answer = { commandId: 'cmd-2', result: { kind: 'error', text: 'Compaction is unavailable because this process has an active compaction, or the agent is not idle.' } }
+      const busy = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'default' })
+      assert.equal(busy.result.status, 'aborted')
+      assert.match(busy.result.message, /not idle/)
+
+      // A focus topic is refused, and nothing is run for it.
+      const focused = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'default', focus_topic: 'the API' })
+      assert.equal(focused.result.status, 'aborted')
+      assert.equal(forwarded.length, 2)
+
+      const other = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'work' })
+      assert.equal(other.error.code, 4001)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('compressReplyOf maps every DSH /compact outcome', () => {
+  assert.deepEqual(compressReplyOf({ result: { kind: 'success', text: 'Compacted 1 history items (~90 tokens).' } }), {
+    status: 'compressed', removed: 1, summary: { headline: 'Compacted 1 history item', token_line: '~90 tokens condensed' },
+  })
+  assert.deepEqual(compressReplyOf({ result: { kind: 'success', text: 'No compactable history yet.' } }), {
+    status: 'compressed', removed: 0, message: 'No compactable history yet.',
+  })
+  // A success line in an unknown wording still compacted: reload, no removed count.
+  assert.deepEqual(compressReplyOf({ result: { kind: 'success', text: 'Condensed the history.' } }), {
+    status: 'compressed', summary: { headline: 'Condensed the history.' },
+  })
+  assert.deepEqual(compressReplyOf({ result: { kind: 'error', text: '' } }), { status: 'aborted', message: 'Compaction was refused.' })
 })

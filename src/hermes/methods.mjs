@@ -101,6 +101,52 @@ export function setupStatusOf(catalog) {
   return failures.length === 0 ? { provider_configured: false } : {}
 }
 
+/** DSH `/compact`'s success line (dsh-command-compact `executeCompact`). */
+const COMPACTED_LINE = /^Compacted (\d+) history items? \(~(\d+) tokens\)\.?$/
+
+/**
+ * The `session.compress` reply for one DSH `/compact` execution.
+ *
+ * Hermex 2.5.0's Hermes chat reads the reply in
+ * `HermesChatTurnCoordinator.compress` (non-canonical branch):
+ * `status:"compressed"` with a non-zero `removed` reloads the transcript and
+ * notes `summary.headline` / `summary.token_line`; `compressed` with
+ * `removed:0`, or `aborted`, leaves the chat as it is and shows the first of
+ * `message`, `summary.note`, `summary.headline`. Anything else is treated as
+ * an unsupported host.
+ *
+ * DSH's command answers one human line, and that line is its whole wire
+ * contract: `Compacted N history items (~T tokens).`, `No compactable history
+ * yet.`, or an error such as the busy refusal while a turn runs. A success
+ * line that does not parse still compacted, so it reloads (no `removed`,
+ * which the client reads as non-zero) with DSH's own words as the headline.
+ *
+ * @param {{result?: {kind?: string, text?: string}}|undefined} execution host command execution.
+ * @returns {object} session.compress reply.
+ */
+export function compressReplyOf(execution) {
+  const kind = execution?.result?.kind
+  const text = typeof execution?.result?.text === 'string' ? execution.result.text.trim() : ''
+  if (kind !== 'success') {
+    return { status: 'aborted', message: text.length > 0 ? text : 'Compaction was refused.' }
+  }
+  const match = COMPACTED_LINE.exec(text)
+  if (match !== null) {
+    const removed = Number.parseInt(match[1], 10)
+    if (removed === 0) return { status: 'compressed', removed: 0, message: text }
+    return {
+      status: 'compressed',
+      removed,
+      summary: {
+        headline: 'Compacted ' + removed + ' history ' + (removed === 1 ? 'item' : 'items'),
+        token_line: '~' + match[2] + ' tokens condensed',
+      },
+    }
+  }
+  if (/^No compactable history/i.test(text)) return { status: 'compressed', removed: 0, message: text }
+  return { status: 'compressed', summary: { headline: text.length > 0 ? text : 'Context compacted' } }
+}
+
 /**
  * Create the method table.
  * @param {object} options options.
@@ -591,6 +637,41 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // /goal creates the goal and the goal round driver continues it, so the
         // phone must not also submit a kickoff prompt ("send").
         return { type: 'exec', output: text }
+      }
+      case 'session.compress': {
+        // Hermex's /compress (and its /compact alias) on a Hermes chat. DSH has
+        // a real manual compaction, the `/compact` command (dsh-command-compact),
+        // run here through the host's command execution exactly as /goal is.
+        // It takes no focus topic, so a focused request is refused rather than
+        // silently compacting something else; it refuses on its own while a
+        // turn or another compaction runs.
+        const sessionId = typeof params.session_id === 'string' && params.session_id.length > 0 ? params.session_id : undefined
+        if (sessionId === undefined) throw rpcError(-32602, 'session.compress needs a session_id')
+        const profile = params.profile === undefined || params.profile === null || params.profile === '' ? PROFILE_NAME : String(params.profile)
+        if (profile !== PROFILE_NAME) {
+          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + profile + '"')
+        }
+        if (typeof host?.executeCommand !== 'function') {
+          throw rpcError(-32601, 'session.compress is not available on this host')
+        }
+        const focus = typeof params.focus_topic === 'string' ? params.focus_topic.trim() : ''
+        if (focus.length > 0) {
+          return { status: 'aborted', message: 'DeepSeek Harness compacts without a focus topic. Send /compress on its own.' }
+        }
+        // No turn stream is attached to an idle chat, so DSH's own
+        // compaction/start and compaction/end never reach the socket here. The
+        // bracket is published around the command instead: "Compacting
+        // context" shows while DSH condenses and ends when it returns
+        // (HermesChatTurnCoordinator.swift:1083-1095).
+        hub.publish('status.update', { kind: 'compacting', text: 'Compacting context' }, sessionId)
+        let execution
+        try {
+          execution = await host.executeCommand({ sessionId, line: '/compact' })
+        } finally {
+          hub.publish('status.update', { kind: 'compacted', text: 'Context compacted' }, sessionId)
+        }
+        if (execution === undefined) throw rpcError(-32601, 'This DeepSeek Harness has no /compact command')
+        return compressReplyOf(execution)
       }
       case 'projects.tree': {
         // Hermes projects are host folders: DSH workspaces are exactly that, and
