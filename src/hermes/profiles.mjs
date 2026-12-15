@@ -254,7 +254,15 @@ export function createProfileMethods({ bots, sessions, host, listSessions }) {
         provider: chosen?.provider,
       })
       if (!outcome.ok) throw rpcError(4062, outcome.reason)
-      return { ok: true, name, model_set: chosen !== undefined, profile: botRow(outcome.bot) }
+      // No model asked for: the bot runs on the host's default, which Hermex
+      // reads as inherited rather than "No model is set".
+      return {
+        ok: true,
+        name,
+        model_set: chosen !== undefined,
+        mirrored: { model_inherited: model === undefined },
+        profile: botRow(outcome.bot),
+      }
     },
 
     /**

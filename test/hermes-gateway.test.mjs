@@ -963,6 +963,11 @@ test('bots: create, list, open the Bot Chat, edit, avatar, soul and delete, as R
       assert.equal((await socket.call('profiles.create', { name: 'hermes' })).error.code, 4062)
       const noModel = await socket.call('profiles.create', { name: 'quill', model: 'no-such-model' })
       assert.equal(noModel.result.model_set, false)
+      assert.equal(noModel.result.mirrored.model_inherited, false)
+      assert.equal(made.result.mirrored.model_inherited, false)
+      const inherits = await socket.call('profiles.create', { name: 'plain' })
+      assert.equal(inherits.result.mirrored.model_inherited, true)
+      await api(harness.base, '/api/profiles/plain', { method: 'DELETE', cookie })
 
       // Every row is a bot to the apps; the main profile stays first and active.
       const listed = await socket.call('profiles.list', { include_sessions: true })
