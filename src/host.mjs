@@ -1713,6 +1713,40 @@ export function createDshHost({ ctx, logger = console }) {
      * Model catalog for the composer.
      * @returns {Promise<object>} catalog.
      */
+    /**
+     * Register one DSH system-prompt section whose text is chosen per session.
+     * DSH asks the section on every assembly with the session being assembled;
+     * an empty answer contributes nothing, so only the sessions `textFor`
+     * answers for are changed. This is how a bot's chats get its soul.
+     * @param {(sessionId: string) => string} textFor text for a DSH session id.
+     * @returns {() => void} removes the section.
+     */
+    promptSection(textFor) {
+      if (typeof ctx.inject !== 'function') return () => {}
+      const fiber = ctx.inject(['systemPrompt'], scope => {
+        const prompt = scope.systemPrompt
+        let order = 1
+        try { order = prompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX') + 1 } catch { /* older registry: after the persona */ }
+        prompt.section({
+          name: 'hermes-facade/bot-soul',
+          order,
+          interpolate: false,
+          text: context => {
+            const sessionId = context?.session?.id
+            if (typeof sessionId !== 'string' || sessionId.length === 0) return ''
+            try {
+              const answer = textFor(sessionId)
+              return typeof answer === 'string' ? answer : ''
+            } catch (error) {
+              logger.warn?.('hermes-facade: bot soul lookup failed: ' + String(error?.message ?? error))
+              return ''
+            }
+          },
+        })
+      })
+      return () => { try { fiber?.dispose?.() } catch { /* already gone with the plugin */ } }
+    },
+
     async models() {
       // ModelCatalog: { default: {provider, model}, groups: [{id, name, models:[{id,name,reasoning}]}], failures }
       return modelCatalog()

@@ -1467,3 +1467,36 @@ test('probeMcpServer maps the probe result to Redde\'s test reply', async () => 
   const failed = build({}, { mcpProbe: { ok: false, stage: 'connect', message: 'ECONNREFUSED', durationMs: 12 } })
   assert.deepEqual(await failed.host.probeMcpServer('docs'), { ok: false, tools: [], error: 'ECONNREFUSED' })
 })
+
+test('promptSection registers one section that answers per DSH session', () => {
+  const sections = []
+  let disposed = false
+  const ctx = {
+    typertGateway: { async invoke() { return {} }, async stream() { return (async function* empty() {})() } },
+    connection: { createPeer: () => ({ principal: 'owner' }) },
+    on: () => () => {},
+    inject(names, callback) {
+      assert.deepEqual(names, ['systemPrompt'])
+      callback({ systemPrompt: { getSectionOrder: () => 0, section: section => { sections.push(section) } } })
+      return { dispose() { disposed = true } }
+    },
+  }
+  const host = createDshHost({ ctx, logger: { info() {}, warn() {} } })
+  const dispose = host.promptSection(id => (id === 'bot-chat' ? 'You are Pelly.' : ''))
+  assert.equal(sections.length, 1)
+  const [section] = sections
+  assert.equal(section.name, 'hermes-facade/bot-soul')
+  assert.equal(section.order, 1)
+  assert.equal(section.interpolate, false)
+  assert.equal(section.text({ session: { id: 'bot-chat' } }), 'You are Pelly.')
+  assert.equal(section.text({ session: { id: 'other' } }), '')
+  assert.equal(section.text({}), '')
+  const throwing = createDshHost({ ctx, logger: { info() {}, warn() {} } })
+  throwing.promptSection(() => { throw new Error('boom') })
+  assert.equal(sections[1].text({ session: { id: 'x' } }), '')
+  dispose()
+  assert.equal(disposed, true)
+  // A host without inject (older composition) registers nothing.
+  const bare = createDshHost({ ctx: { ...ctx, inject: undefined }, logger: { info() {}, warn() {} } })
+  assert.equal(typeof bare.promptSection(() => ''), 'function')
+})

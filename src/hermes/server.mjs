@@ -45,6 +45,8 @@ import {
   createTicketStore,
 } from './protocol.mjs'
 import { createSessionRegistry } from './sessions.mjs'
+import { createBotStore, DEFAULT_PROFILE } from './bots.mjs'
+import { soulOf } from './profiles.mjs'
 import { commandsOf, modelOptionsOf, sessionRowOf, transcriptRowOf } from './shapes.mjs'
 import { createForeignTurns } from './foreign.mjs'
 import { createTurnRunner, infoPayload } from './turn.mjs'
@@ -398,6 +400,15 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
   requests.call.cancelSession = (sessionId, reason) => requests.cancelSession(sessionId, reason)
 
   const sessions = createSessionRegistry({ backend, dir: config.dir, logger })
+  const bots = createBotStore({ dir: config.dir })
+  // A bot's chats get its soul through one DSH system-prompt section, asked per
+  // session: the bot's soul for its chats, empty (no contribution) for others.
+  const disposeSoul = typeof host?.promptSection === 'function'
+    ? host.promptSection(sessionId => {
+      const profile = sessions.ownerOf(sessionId)?.profile
+      return typeof profile === 'string' ? soulOf(bots.get(profile)) : ''
+    })
+    : undefined
 
   /**
    * Per-session revision counters for the client's write fence.
@@ -489,7 +500,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     })
     : undefined
   const methods = createMethods({
-    backend, hub, runner, requests, sessions, uploadsDir: uploads, host, foreign, bumpRevision, logger,
+    backend, hub, runner, requests, sessions, uploadsDir: uploads, host, foreign, bots, bumpRevision, logger,
     transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
   })
 
@@ -710,7 +721,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
    * @param {URL} url request url.
    * @returns {Promise<object>} body.
    */
-  async function sessionPage(url) {
+  async function sessionPage(url, profile = DEFAULT_PROFILE) {
     const archived = url.searchParams.get('archived') ?? 'exclude'
     const order = url.searchParams.get('order') ?? 'recent'
     // `?limit=0` is a legal page size (no rows); the old `|| 20` turned it into
@@ -727,6 +738,12 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     const reply = await backend.call('GET', '/api/sessions', { query: { include_archived: 1 } })
     if (reply.status !== 200) throw new Error('session list failed (HTTP ' + reply.status + ')')
     let rows = Array.isArray(reply.json?.sessions) ? reply.json.sessions : []
+    // One profile's chats ("all": every profile's), never a hidden Bot Chat.
+    rows = rows.filter(row => {
+      const id = String(row?.session_id ?? row?.sessionId ?? '')
+      if (sessions.isHidden(id)) return false
+      return profile === 'all' || sessions.profileOf(id) === profile
+    })
     if (archived === 'exclude') rows = rows.filter(row => row.archived !== true)
     else if (archived === 'only') rows = rows.filter(row => row.archived === true)
     if (order === 'created') {
@@ -737,7 +754,10 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     }
     const total = rows.length
     return {
-      sessions: rows.slice(offset, offset + limit).map(sessionRowOf),
+      sessions: rows.slice(offset, offset + limit).map(row => {
+        const shaped = sessionRowOf(row)
+        return { ...shaped, profile: sessions.profileOf(shaped.id) }
+      }),
       total,
       limit,
       offset,
@@ -1070,7 +1090,17 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       return
     }
     if (method === 'GET' && path === '/api/profiles') {
-      sendJson(res, 200, { profiles: [profilesActiveBody().active], active: 'default' })
+      sendJson(res, 200, { profiles: [profilesActiveBody().active, ...bots.list().map(bot => bot.name)], active: 'default' })
+      return
+    }
+    // Deleting a bot (both apps; never the main profile). Its chats stay in
+    // DeepSeek Harness, out of the apps' lists.
+    const profileMatch = /^\/api\/profiles\/([^/]+)$/.exec(path)
+    if (profileMatch !== null && method === 'DELETE') {
+      const name = decodeURIComponent(profileMatch[1])
+      if (name === DEFAULT_PROFILE) { sendJson(res, 400, { detail: 'The main profile cannot be deleted' }); return }
+      if (!bots.remove(name)) { sendJson(res, 404, { detail: 'Profile not found' }); return }
+      sendJson(res, 200, { ok: true, name })
       return
     }
     if (method === 'GET' && path === '/api/config') {
@@ -1285,6 +1315,19 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     const soulMatch = /^\/api\/profiles\/([^/]+)\/soul$/.exec(path)
     if (soulMatch !== null) {
       const name = decodeURIComponent(soulMatch[1])
+      const bot = bots.get(name)
+      if (bot !== undefined) {
+        if (method === 'GET') { sendJson(res, 200, { content: bot.soul, exists: bot.soul.length > 0 }); return }
+        if (method === 'PUT') {
+          const body = await readJson(req)
+          if (typeof body?.content !== 'string') { sendJson(res, 400, { detail: 'content must be a string' }); return }
+          bots.update(name, { soul: body.content })
+          sendJson(res, 200, { ok: true, content: body.content })
+          return
+        }
+        sendJson(res, 405, { detail: 'Method Not Allowed' })
+        return
+      }
       if (name !== profilesActiveBody().active) { sendJson(res, 404, { detail: 'Not Found' }); return }
       if (method === 'GET') { sendJson(res, 200, { content: '', exists: false }); return }
       if (method === 'PUT') {
@@ -1525,11 +1568,11 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     // no sessions.
     if (method === 'GET' && path === '/api/profiles/sessions') {
       const profile = url.searchParams.get('profile') ?? 'all'
-      if (profile !== 'all' && profile !== 'default') {
+      if (profile !== 'all' && !bots.has(profile)) {
         sendJson(res, 200, { sessions: [], total: 0, limit: 0, offset: 0, storage: {} })
         return
       }
-      sendJson(res, 200, await sessionPage(url))
+      sendJson(res, 200, await sessionPage(url, profile))
       return
     }
     if (method === 'POST' && path === '/api/sessions/import') {
@@ -1858,6 +1901,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      * @returns {Promise<void>} resolves when closed.
      */
     close() {
+      disposeSoul?.()
       runner.dispose()
       foreign?.dispose()
       changes.dispose()

@@ -17,6 +17,7 @@ import { basename, join, sep } from 'node:path'
 import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
 import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
+import { BOT_CHAT_TITLE, createProfileMethods } from './profiles.mjs'
 import { PLUGIN_CODES, listableBundle, pluginRowOf, pluginsBodyOf, toggleReplyOf, updateReplyOf, parseManageParams } from './plugins.mjs'
 
 /**
@@ -178,8 +179,42 @@ function projectOf(workspace) {
  * @param {object} [options.logger] logger.
  * @returns {{dispatch: Function, unavailable: Set<string>}} methods.
  */
-export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, foreign, bumpRevision = () => {}, transcript, logger = console }) {
+export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, foreign, bots, bumpRevision = () => {}, transcript, logger = console }) {
   const unavailable = new Set()
+  /** Bot profiles; a gateway built without a bot store has only the main profile. */
+  const profiles = bots === undefined ? undefined : createProfileMethods({ bots, sessions, host, listSessions: rawRows })
+
+  /**
+   * Whether a profile exists here: the main one, or a bot.
+   * @param {string} name profile name.
+   * @returns {boolean} known.
+   */
+  function knownProfile(name) {
+    return name === PROFILE_NAME || profiles?.has(name) === true
+  }
+
+  /**
+   * The profile a call names, defaulting to the main one; 4001 for an unknown name.
+   * @param {unknown} value requested profile.
+   * @returns {string} profile name.
+   */
+  function profileParam(value) {
+    const name = value === undefined || value === null || value === '' ? PROFILE_NAME : String(value)
+    if (!knownProfile(name)) throw rpcError(4001, 'There is no profile named "' + name + '" on this DeepSeek Harness')
+    return name
+  }
+
+  /**
+   * Whether a chat shows in a profile's lists: it is that profile's, and not a
+   * hidden Bot Chat unless hidden ones were asked for.
+   * @param {string} id DSH or client session id.
+   * @param {string} profile profile name.
+   * @param {boolean} includeHidden include hidden chats.
+   * @returns {boolean} listed.
+   */
+  function listedIn(id, profile, includeHidden) {
+    return sessions.profileOf(id) === profile && (includeHidden || !sessions.isHidden(id))
+  }
 
   /**
    * Find the app's appended image reference blocks and resolve them to staged
@@ -344,10 +379,21 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
    * List every facade session row.
    * @returns {Promise<object[]>} rows.
    */
-  async function rows() {
+  async function rawRows() {
     const reply = await backend.call('GET', '/api/sessions', { query: { include_archived: 1 } })
     if (reply.status !== 200) throw rpcError(-32000, 'Session list failed (HTTP ' + reply.status + ')')
     return Array.isArray(reply.json?.sessions) ? reply.json.sessions : []
+  }
+
+  /**
+   * One profile's session rows: a bot's chats are its own, never the main list's.
+   * @param {object} [scope] scope.
+   * @param {string} [scope.profile] profile name.
+   * @param {boolean} [scope.includeHidden] include hidden Bot Chats.
+   * @returns {Promise<object[]>} rows.
+   */
+  async function rows({ profile = PROFILE_NAME, includeHidden = false } = {}) {
+    return (await rawRows()).filter(row => listedIn(String(row?.session_id ?? row?.sessionId ?? ''), profile, includeHidden))
   }
 
   /**
@@ -442,7 +488,15 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // clarify as reverse requests. Refusing it withdraws approvals silently.
         return { ok: true, server_requests: true }
       case 'profiles.list':
-        return profilesListBody()
+        return profiles === undefined ? profilesListBody() : await profiles.list(p)
+      case 'profiles.create':
+        if (profiles === undefined) throw rpcError(-32601, 'Bots are not available on this host')
+        return await profiles.create(p)
+      case 'profiles.get_asset':
+        return profiles === undefined ? { found: false, asset: String(p.asset ?? '') } : profiles.getAsset(p)
+      case 'profiles.set_asset':
+        if (profiles === undefined) throw rpcError(-32601, 'Bots are not available on this host')
+        return profiles.setAsset(p)
       case 'profiles.describe': {
         // Hermex's Default Model page (#1685, `HermesDefaultModelView.swift`)
         // reads the Profile's model as `model.default` + `model.provider`
@@ -450,12 +504,19 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // default the catalog reports; profiles.configure below writes it.
         const requested = typeof p.name === 'string' && p.name.length > 0 ? p.name : PROFILE_NAME
         if (requested !== PROFILE_NAME) {
+          if (profiles !== undefined) return profiles.describe(requested)
           throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + requested + '"')
         }
         const selection = typeof host?.models === 'function' ? (await host.models().catch(() => ({})))?.default : undefined
         const pinned = typeof selection?.model === 'string' && selection.model.length > 0
           && typeof selection?.provider === 'string' && selection.provider.length > 0
-        return { ...profileRow(), ...(pinned ? { model: { default: selection.model, provider: selection.provider } } : {}) }
+        return {
+          ...profileRow(),
+          description: '',
+          soul: '',
+          ...(profiles !== undefined ? bots.uiMetaOf(PROFILE_NAME) : {}),
+          ...(pinned ? { model: { default: selection.model, provider: selection.provider } } : {}),
+        }
       }
       case 'insights.get':
         // DSH exposes no message count; the Usage screen marks its Messages total
@@ -464,10 +525,51 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       case 'session.most_recent':
         return { ok: true }
       case 'session.list': {
-        const list = await rows()
-        // The row shape the list decodes, not just id/title: the Bot Chat lookup
-        // needs resolved_id, and a row without its title/timestamps sorts badly.
-        return { sessions: list.map(row => ({ ...sessionRowOf(row), resolved_id: null })) }
+        // Scoped as Hermes scopes it: one profile's chats, hidden Bot Chats
+        // only when asked for, and an exact title when one is named. A bot's
+        // chat is found this way: `{profile, title: "Bot Chat", include_hidden}`,
+        // which both apps need to answer with exactly one row carrying a
+        // resolved_id (the id it resumes by).
+        const profile = profileParam(p.profile)
+        const includeHidden = p.include_hidden === true
+        const title = typeof p.title === 'string' && p.title.length > 0 ? p.title : undefined
+        const lookup = title !== undefined || includeHidden || profile !== PROFILE_NAME
+        let list = (await rows({ profile, includeHidden }))
+          .filter(row => title === undefined || row.title === title)
+          .map(row => {
+            const shaped = sessionRowOf(row)
+            return { ...shaped, profile, hidden: sessions.isHidden(shaped.id), resolved_id: lookup ? shaped.id : null }
+          })
+        // A Bot Chat opened but never written to has no DSH session yet; it is
+        // still the bot's chat, so a second open finds it instead of making another.
+        if (lookup) {
+          for (const draft of sessions.unpromotedOf(profile)) {
+            if (title !== undefined && draft.title !== title) continue
+            if (!includeHidden && draft.hidden === true) continue
+            list.push({
+              id: draft.id, source: 'gui', ...(typeof draft.title === 'string' ? { title: draft.title } : {}),
+              started_at: draft.createdAt, last_active: draft.createdAt, pinned: false, archived: false, unread: false,
+              hidden: draft.hidden === true, message_count: 0, profile, resolved_id: draft.id,
+            })
+          }
+        }
+        if (Number.isSafeInteger(p.limit) && p.limit >= 0) list = list.slice(0, p.limit)
+        return { sessions: list }
+      }
+      case 'session.archive': {
+        // Redde's Start Fresh puts a bot's chat aside this way.
+        const sessionId = String(p.session_id ?? '')
+        if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+        const archived = p.archived !== false
+        if (sessions.draft(sessionId) !== undefined && sessions.resolve(sessionId) === sessionId) {
+          // Never written to: there is nothing in DSH to archive, so the draft goes.
+          if (archived) sessions.forget(sessionId)
+          return { ok: true, session_id: sessionId, archived }
+        }
+        const reply = await backend.call('POST', '/api/session/archive', { body: { session_id: sessions.resolve(sessionId), archived } })
+        if (reply.json?.ok !== true) throw rpcError(-32000, String(reply.json?.error ?? 'Archive refused'))
+        bumpRevision(sessionId)
+        return { ok: true, session_id: sessionId, archived }
       }
       case 'session.active_list':
         // The list's live-state read; the contract maps streaming to Working
@@ -478,12 +580,26 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // membership against it, so creating it now would lock the folder before
         // the composer can pick one. promote() creates it on the first prompt.
         const requestedCwd = typeof p.cwd === 'string' && p.cwd.trim().length > 0 ? p.cwd.trim() : undefined
-        const draft = sessions.createDraft({ cwd: requestedCwd ?? await defaultWorkspace() })
+        // A bot's chat names the bot: it is listed under the bot, given the
+        // bot's soul, and starts on the bot's model.
+        const profile = profileParam(p.profile)
+        const bot = profile === PROFILE_NAME ? undefined : bots?.get(profile)
+        const draft = sessions.createDraft({
+          cwd: requestedCwd ?? await defaultWorkspace(),
+          ...(profile !== PROFILE_NAME ? { profile } : {}),
+          hidden: p.hidden === true,
+        })
         if (typeof p.title === 'string' && p.title.length > 0) sessions.noteTitle(draft.id, p.title)
         // /clear opens a chat on its old folder and model; a plain new chat takes
         // the host's defaults, so the composer's chips start populated.
-        if (typeof p.model === 'string' && p.model.length > 0) sessions.update(draft.id, { model: p.model })
-        if (typeof p.provider === 'string' && p.provider.length > 0) sessions.update(draft.id, { provider: p.provider })
+        if (typeof p.model === 'string' && p.model.length > 0) {
+          sessions.update(draft.id, { model: p.model })
+          if (typeof p.provider === 'string' && p.provider.length > 0) sessions.update(draft.id, { provider: p.provider })
+        } else if (bot?.model !== undefined) {
+          sessions.update(draft.id, { model: bot.model, ...(bot.provider !== undefined ? { provider: bot.provider } : {}) })
+        } else if (typeof p.provider === 'string' && p.provider.length > 0) {
+          sessions.update(draft.id, { provider: p.provider })
+        }
         const defaults = await defaultState()
         return {
           session_id: draft.id,
@@ -698,6 +814,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // other section reports applied:false instead of pretending it was kept.
         const name = p.name === undefined || p.name === null || p.name === '' ? PROFILE_NAME : String(p.name)
         if (name !== PROFILE_NAME) {
+          if (profiles !== undefined) return await profiles.configure(p)
           throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + name + '"')
         }
         const applied = {}
@@ -710,7 +827,11 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (p.soul !== undefined) applied.soul = false
         if (p.description !== undefined) applied.description = false
         if (p.enabled_toolsets !== undefined) applied.toolsets = false
-        if (p.ui_meta !== undefined) applied.ui_meta = false
+        // The main profile's app settings (Redde's bot messaging switch, a face).
+        if (p.ui_meta !== undefined) {
+          if (profiles !== undefined) profiles.configureMainMeta(p, applied)
+          else applied.ui_meta = false
+        }
         if (p.disabled_skills !== undefined) applied.skills = false
         if (p.enabled_mcp_servers !== undefined) applied.mcp_servers = false
         return { ok: true, name, applied }
@@ -775,10 +896,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // turn or another compaction runs.
         const sessionId = typeof params.session_id === 'string' && params.session_id.length > 0 ? params.session_id : undefined
         if (sessionId === undefined) throw rpcError(-32602, 'session.compress needs a session_id')
-        const profile = params.profile === undefined || params.profile === null || params.profile === '' ? PROFILE_NAME : String(params.profile)
-        if (profile !== PROFILE_NAME) {
-          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + profile + '"')
-        }
+        profileParam(params.profile)
         if (typeof host?.executeCommand !== 'function') {
           throw rpcError(-32601, 'session.compress is not available on this host')
         }
@@ -812,7 +930,14 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // their session membership is what the client draws its lanes from.
         const reply = await backend.call('GET', '/api/workspaces')
         const workspaces = Array.isArray(reply.json?.workspaces) ? reply.json.workspaces : []
-        return { projects: workspaces.map(projectOf) }
+        return {
+          projects: workspaces.map(projectOf)
+            .map(project => {
+              // A bot's chats are its own, not the folder's lane.
+              const sessionIds = project.sessionIds.filter(id => listedIn(id, PROFILE_NAME, false))
+              return { ...project, sessionIds, sessionCount: sessionIds.length }
+            }),
+        }
       }
       case 'projects.project_sessions': {
         // One project with its sessions, in the tree's repos[].groups[] lanes.
@@ -831,6 +956,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (listed.status !== 200) throw new Error('session list failed (HTTP ' + listed.status + ')')
         const rows = (Array.isArray(listed.json?.sessions) ? listed.json.sessions : [])
           .filter(item => item?.archived !== true && members.has(String(item?.session_id ?? item?.sessionId ?? '')))
+          .filter(item => listedIn(String(item?.session_id ?? item?.sessionId ?? ''), PROFILE_NAME, false))
           .sort((left, right) =>
             Number(right.last_message_at ?? right.updated_at ?? 0) - Number(left.last_message_at ?? left.updated_at ?? 0))
           .map(sessionRowOf)
@@ -936,12 +1062,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (typeof host?.models !== 'function') {
           throw rpcError(-32601, 'setup.status is not available on this host')
         }
-        const requested = p.profile === undefined || p.profile === null || p.profile === '' ? PROFILE_NAME : String(p.profile)
         // A Webapp host answers a Profile it does not have with 4001
-        // profile_mismatch; this host has exactly one.
-        if (requested !== PROFILE_NAME) {
-          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + requested + '"')
-        }
+        // profile_mismatch; a bot runs on the same providers as the main one.
+        profileParam(p.profile)
         return setupStatusOf(await host.models())
       }
       case 'plugins.manage': {
