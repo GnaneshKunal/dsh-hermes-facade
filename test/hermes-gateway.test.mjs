@@ -3266,3 +3266,92 @@ test('a screen reattaching mid-turn replays the active turn instead of a hole', 
     await harness.facade.close()
   }
 })
+
+test('Tasks, projects and skills changes reach the socket as empty, coalesced events', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const of = type => socket.frames.filter(frame => frame.params?.type === type)
+      /**
+       * Wait until a type has been seen `count` times.
+       * @param {string} type event type.
+       * @param {number} count wanted count.
+       * @returns {Promise<void>} resolves once seen.
+       */
+      const seen = async (type, count) => {
+        const deadline = Date.now() + 3000
+        while (of(type).length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+        assert.equal(of(type).length, count, type + ' should have arrived ' + count + ' time(s)')
+      }
+
+      // Each Tasks mutation the phone makes announces cron.changed.
+      const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'Summarise', schedule: 'every 5m' } })
+      assert.equal(created.status, 200)
+      const id = created.json.id
+      await seen('cron.changed', 1)
+      // The frame is the process-wide shape the client matches on params.type
+      // alone (HermesChangeFeed.swift:32): no session id, seq 0, empty payload.
+      assert.deepEqual(of('cron.changed')[0], {
+        jsonrpc: '2.0', method: 'event', params: { type: 'cron.changed', seq: 0, payload: {} },
+      })
+      const steps = [
+        ['PUT', '/api/cron/jobs/' + id, { updates: { name: 'Renamed' } }],
+        ['POST', '/api/cron/jobs/' + id + '/pause', {}],
+        ['POST', '/api/cron/jobs/' + id + '/resume', {}],
+        ['POST', '/api/cron/jobs/' + id + '/trigger', {}],
+        ['DELETE', '/api/cron/jobs/' + id, undefined],
+      ]
+      let expected = 1
+      for (const [method, path, body] of steps) {
+        const reply = await api(harness.base, path, { cookie, method, ...(body === undefined ? {} : { body }) })
+        assert.equal(reply.status, 200, method + ' ' + path)
+        expected += 1
+        await seen('cron.changed', expected)
+      }
+
+      // Reads change nothing and announce nothing.
+      await api(harness.base, '/api/cron/jobs', { cookie })
+      await new Promise(resolve => setTimeout(resolve, 400))
+      assert.equal(of('cron.changed').length, expected)
+
+      // A burst from the host (a run persisting its delivery, then reaching
+      // idle) is folded into one frame.
+      for (let index = 0; index < 5; index += 1) harness.host.simulateChange('cron')
+      await seen('cron.changed', expected + 1)
+      await new Promise(resolve => setTimeout(resolve, 400))
+      assert.equal(of('cron.changed').length, expected + 1, 'a burst sends one frame')
+
+      // Project and skill changes made outside the phone are announced too.
+      harness.host.simulateChange('projects')
+      harness.host.simulateChange('skills')
+      await seen('projects.changed', 1)
+      await seen('skills.changed', 1)
+      assert.deepEqual(of('skills.changed')[0].params, { type: 'skills.changed', seq: 0, payload: {} })
+
+      // An unknown kind is not invented into an event.
+      harness.host.simulateChange('memory')
+      await new Promise(resolve => setTimeout(resolve, 400))
+      assert.equal(socket.frames.some(frame => frame.params?.type === 'memory.changed'), false)
+
+      // Live notices, not session history: nothing to replay.
+      const replay = await socket.call('session.events.since', { session_id: 'sess-mock', last_seen: 0 })
+      assert.equal(replay.result.events.some(event => /\.changed$/.test(event.type)), false)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('closing the gateway stops following host changes', async () => {
+  const harness = await boot()
+  assert.equal(harness.host.changeListenerCount, 1, 'the gateway follows the host while it runs')
+  await harness.gateway.close()
+  await harness.facade.close()
+  assert.equal(harness.host.changeListenerCount, 0, 'no listener is left behind after close')
+})

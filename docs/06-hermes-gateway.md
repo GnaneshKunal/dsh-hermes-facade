@@ -231,9 +231,17 @@ quiet ring; after settle the ring trims back to 5000. A cursor before the turn
 start, a cold open (cursor 0), or a runtime/epoch change still answers
 `truncated` and the Hermex client rebuilds from the persisted transcript, which
 does not yet contain the in-flight rows. A turn over 20,000 events falls back to
-honest truncation. The one exception is
-`sessions.changed`: it is process-wide (no `session_id`, `seq:0`) and live-only,
-because a screen that missed it re-reads `session.active_list` on reattach.
+honest truncation. The exceptions are the change events `sessions.changed`,
+`cron.changed`, `projects.changed` and `skills.changed`: they are process-wide
+(no `session_id`, `seq:0`, `payload:{}`) and live-only, because a screen that
+missed one re-reads its catalogue when it reappears or returns to the
+foreground. Hermex 2.5 matches them on `params.type` alone on the socket it
+already holds; there is no subscribe call (`HermesChangeFeed.swift:32`,
+`SessionListViewModel.swift:1671`). The last three come from DSH's own signals
+(`src/hermes/changes.mjs`, `src/host.mjs` `onChange`), so a change made in the
+DSH UI or by an agent tool reaches the phone as well as one the phone made, and
+each type is coalesced to at most one frame per 250 ms. Every attached socket
+redeemed a ticket, and this host serves one profile, so every socket gets them.
 
 | Type | Payload |
 |---|---|
@@ -246,6 +254,9 @@ because a screen that missed it re-reads `session.active_list` on reattach.
 | `tool.complete` | `{name, tool_id, result, is_error?}` |
 | `session.title` | `{session_id, title}` |
 | `sessions.changed` | `{}`; broadcast on turn start/end and request open/settle, no replay |
+| `cron.changed` | `{}`; on DSH's `schedule/changed`: Task create, edit, pause/resume, delete, and a run starting (its delivery persisted) or reaching idle. Tasks re-reads `/api/cron/jobs` |
+| `projects.changed` | `{}`; on a `workspace/follow` `upsert`/`remove`/`order`/`replace` increment (a lane added, removed, renamed, reordered or refiled; pin/archive moves are not lanes). The cached workspace baseline is dropped first so `projects.tree` answers fresh; a reopened follow stream announces once for what it missed |
+| `skills.changed` | `{}`; on DSH's `skills/change` registry invalidation (a provider, runtime contribution or watched skill directory changed). Skills re-reads `/api/skills` |
 | `session.control.update` | `{control:{goal:{title,status,turns_used,max_turns}}}` or `{control:{}}` after a successful `/goal` command; the same snapshot `session.control.read` returns, no loop/heartbeat keys |
 | `session.usage` | `{usage: {input, output, context_used, context_max}}`; the live context ring, sent with the assistant message and again inside `message.complete`. No `estimated_cost`: chat telemetry has no pricing; the Usage screen reads cost from `dsh-cost-meter` instead |
 | `message.complete` | `{status: complete|error|interrupted, text, usage?}`; `usage` is `{input, output, context_used, context_max}` |

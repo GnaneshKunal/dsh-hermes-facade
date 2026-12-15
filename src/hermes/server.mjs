@@ -26,6 +26,7 @@ import {
   repoStatus, revertFile, revParse, reviewDiff, reviewList, stageFile, switchBranch, unstageFile,
 } from './git.mjs'
 import { createEventHub, publishSessionsChanged } from './events.mjs'
+import { createChangeBroadcaster } from './changes.mjs'
 import { createMethods } from './methods.mjs'
 import { decodeUpload, sanitizeUploadName } from './uploads.mjs'
 import {
@@ -235,6 +236,9 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     ...(Number.isSafeInteger(turnRetain) && turnRetain > 0 ? { turnRetain } : {}),
   })
   const connections = new Set()
+  // cron.changed / projects.changed / skills.changed from DSH's own signals
+  // (see changes.mjs); a host without onChange simply sends none of them.
+  const changes = createChangeBroadcaster({ hub, host, logger })
 
   /**
    * Sockets that advertised `client.capabilities {server_requests:true}`.
@@ -1728,6 +1732,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      */
     close() {
       runner.dispose()
+      changes.dispose()
       for (const connection of connections) {
         try { connection.close(1001, 'server stopping') } catch { /* already gone */ }
       }

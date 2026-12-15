@@ -1160,3 +1160,131 @@ test('a broken bundle reply is an error, never an empty bundle list', async () =
   await assert.rejects(() => host.plugins.listBundles(), /no bundle list/)
   await assert.rejects(() => host.plugins.available())
 })
+
+/**
+ * A host whose cordis events and workspace/follow stream the test drives.
+ * @returns {object} harness.
+ */
+function buildChanges() {
+  const handlers = new Map()
+  const streams = []
+  let baselineItems = [{ workspaceId: 'ws-1', path: '/w/one', title: 'One', sessionIds: ['s1'] }]
+  const gateway = {
+    async invoke() { return {} },
+    stream(request) {
+      if (request.namespace !== 'workspace' || request.method !== 'follow') {
+        return Promise.resolve((async function* empty() {})())
+      }
+      const queue = []
+      let wake
+      let ended = false
+      const channel = {
+        push(frame) { queue.push(frame); wake?.() },
+        end() { ended = true; wake?.() },
+      }
+      streams.push(channel)
+      request.signal?.addEventListener('abort', () => channel.end(), { once: true })
+      queue.push({ type: 'baseline', value: { items: baselineItems, archivedSessionIds: [], pinnedSessionIds: [] } })
+      return Promise.resolve((async function* frames() {
+        while (true) {
+          if (queue.length > 0) { yield queue.shift(); continue }
+          if (ended) return
+          await new Promise(resolve => { wake = resolve })
+          wake = undefined
+        }
+      })())
+    },
+  }
+  const ctx = {
+    typertGateway: gateway,
+    connection: { createPeer: () => ({ principal: 'owner' }) },
+    on(event, handler) {
+      handlers.set(event, handler)
+      return () => handlers.delete(event)
+    },
+  }
+  const host = createDshHost({ ctx, logger: { info() {}, warn() {} } })
+  return {
+    host,
+    handlers,
+    streams,
+    setBaseline(items) { baselineItems = items },
+  }
+}
+
+/**
+ * Let queued stream frames and microtasks run.
+ * @returns {Promise<void>} resolves after a tick.
+ */
+const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+
+test('onChange follows schedule/changed, skills/change and workspace increments', async () => {
+  const harness = buildChanges()
+  assert.equal(harness.handlers.has('schedule/changed') || harness.handlers.has('skills/change'), false,
+    'nothing is attached before anyone listens')
+  assert.equal(harness.streams.length, 0)
+
+  const kinds = []
+  const stop = harness.host.onChange(kind => kinds.push(kind))
+  await settle()
+  assert.ok(harness.handlers.has('schedule/changed'))
+  assert.ok(harness.handlers.has('skills/change'))
+  assert.equal(harness.streams.length, 1, 'one workspace/follow stream is held open')
+  assert.deepEqual(kinds, [], 'the first baseline is not a change')
+
+  harness.handlers.get('schedule/changed')()
+  harness.handlers.get('skills/change')()
+  assert.deepEqual(kinds, ['cron', 'skills'])
+
+  // Lane-shaping increments announce projects; pin/archive sets do not.
+  const stream = harness.streams[0]
+  stream.push({ type: 'upsert', workspace: { workspaceId: 'ws-1', path: '/w/one', title: 'One', sessionIds: ['s1', 's2'] } })
+  stream.push({ type: 'pinned', pinnedSessionIds: ['s1'] })
+  stream.push({ type: 'archived', archivedSessionIds: ['s2'] })
+  stream.push({ type: 'order', workspaceIds: ['ws-1'] })
+  stream.push({ type: 'remove', workspaceId: 'ws-1' })
+  await settle()
+  assert.deepEqual(kinds, ['cron', 'skills', 'projects', 'projects', 'projects'])
+
+  stop()
+  assert.equal(harness.handlers.has('schedule/changed') || harness.handlers.has('skills/change'), false,
+    'the last listener releases the DSH events')
+  await settle()
+  harness.host.dispose()
+})
+
+test('a workspace increment invalidates the cached baseline projects.tree reads', async () => {
+  const harness = buildChanges()
+  const before = await harness.host.workspaces()
+  assert.deepEqual(before.workspaces.map(row => row.name), ['One'])
+  const kinds = []
+  harness.host.onChange(kind => kinds.push(kind))
+  await settle()
+  // DSH renamed the workspace: without invalidation the 5 s cache would hand
+  // the phone's re-read the old label right after projects.changed.
+  const follower = harness.streams.at(-1)
+  harness.setBaseline([{ workspaceId: 'ws-1', path: '/w/one', title: 'Renamed', sessionIds: ['s1'] }])
+  follower.push({ type: 'upsert', workspace: { workspaceId: 'ws-1', path: '/w/one', title: 'Renamed', sessionIds: ['s1'] } })
+  await settle()
+  assert.deepEqual(kinds, ['projects'])
+  const after = await harness.host.workspaces()
+  assert.deepEqual(after.workspaces.map(row => row.name), ['Renamed'])
+  harness.host.dispose()
+})
+
+test('a dropped workspace stream reopens and announces the fresh baseline', async () => {
+  const harness = buildChanges()
+  const kinds = []
+  harness.host.onChange(kind => kinds.push(kind))
+  await settle()
+  harness.streams[0].end()
+  // The follower waits about a second before reopening.
+  const deadline = Date.now() + 3000
+  while (harness.streams.length < 2 && Date.now() < deadline) await settle()
+  assert.equal(harness.streams.length, 2, 'the stream is reopened')
+  await settle()
+  assert.deepEqual(kinds, ['projects'], 'changes missed in the gap are announced once')
+  harness.host.dispose()
+  assert.equal(harness.handlers.has('schedule/changed') || harness.handlers.has('skills/change'), false,
+    'dispose releases the DSH events')
+})
