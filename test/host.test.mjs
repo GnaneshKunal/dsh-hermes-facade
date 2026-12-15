@@ -95,7 +95,15 @@ function build(existingWorkspaces = {}, options = {}) {
         if (request.method === 'run') return { id: request.args?.request?.id, status: 'active' }
         if (request.method === 'history') return { id: request.args?.request?.id, records: [] }
       }
-      if (request.method === 'modelCatalog') return options.catalog ?? defaultCatalog()
+      if (request.method === 'modelCatalog') {
+        if (options.catalogAt === 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
+        return options.catalog ?? defaultCatalog()
+      }
+      if (request.namespace === 'models' && request.method === 'catalog') {
+        // DSH 0.3 serves the catalog here; a 0.2 host has no `models` namespace.
+        if (options.catalogAt !== 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
+        return options.catalog ?? defaultCatalog()
+      }
       if (request.namespace === 'speech' && request.method === 'transcribe') {
         // A fake speech Remote: the shape of failure is what the listener maps,
         // so the test picks it with `speech`.
@@ -1287,4 +1295,18 @@ test('a dropped workspace stream reopens and announces the fresh baseline', asyn
   harness.host.dispose()
   assert.equal(harness.handlers.has('schedule/changed') || harness.handlers.has('skills/change'), false,
     'dispose releases the DSH events')
+})
+
+test('the model catalog is read from DSH 0.3 models/catalog, falling back to session/modelCatalog', async () => {
+  // DSH 0.3 moved the catalog to the settings controller's `models` namespace.
+  const current = build({}, { catalog: twoProviderCatalog(), catalogAt: 'models' })
+  const fromModels = await current.host.models()
+  assert.deepEqual(fromModels.groups.map(group => group.id), twoProviderCatalog().groups.map(group => group.id))
+  assert.equal(current.calls.some(entry => entry.method === 'modelCatalog'), false, 'the old address is not asked when the new one answers')
+
+  // A 0.2 host has no `models` namespace: the old address still serves it.
+  const legacy = build({}, { catalog: twoProviderCatalog() })
+  const fromSession = await legacy.host.models()
+  assert.deepEqual(fromSession.groups.map(group => group.id), twoProviderCatalog().groups.map(group => group.id))
+  assert.ok(legacy.calls.some(entry => entry.namespace === 'models' && entry.method === 'catalog'), 'the new address is tried first')
 })

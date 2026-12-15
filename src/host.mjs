@@ -247,12 +247,25 @@ export function createDshHost({ ctx, logger = console }) {
    * Model catalog, cached briefly so a composer open does not query every
    * provider. A failed read returns the last good value (or {}) and retries on
    * the next call instead of pinning the failure.
+   *
+   * DSH 0.3 moved the catalog from `session/modelCatalog` to the settings
+   * controller's `models/catalog` (dsh-api-settings-controller `models.ts`),
+   * with the same ModelCatalog shape. Against 0.3 the old address answers
+   * nothing usable, so the model picker and `setup.status` saw an empty
+   * catalog. The new address is tried first; the old one stays as the
+   * fallback for a 0.2 host, which has no `models` namespace.
    * @returns {Promise<object>} ModelCatalog value.
    */
   async function modelCatalog() {
     if (catalogCache !== undefined && Date.now() - catalogCacheAt < CATALOG_TTL_MS) return catalogCache
     try {
-      const value = await invoke('session', 'modelCatalog', {})
+      let value
+      try {
+        value = await invoke('models', 'catalog', {})
+      } catch { value = undefined }
+      if (value === null || typeof value !== 'object' || !Array.isArray(value.groups)) {
+        value = await invoke('session', 'modelCatalog', {})
+      }
       catalogCache = value ?? {}
       catalogCacheAt = Date.now()
       return catalogCache

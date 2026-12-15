@@ -48,6 +48,14 @@ the v2.5.0 client sources.
   `execFile` under the git fence, with timeouts, prompts off and `GH_REPO` /
   `GH_HOST` / editor / browser / debug variables removed.
 
+### Fixed
+
+- **The model picker was empty on DSH 0.3.** DSH 0.3 moved the model catalog
+  from `session/modelCatalog` to the settings controller's `models/catalog`
+  (same shape), so `model.options`, `/api/models` and `setup.status` saw no
+  providers. The catalog is now read from `models/catalog`, with
+  `session/modelCatalog` kept as the fallback for a 0.2 host.
+
 ### Not done, on purpose
 
 - No `model_switch.dropped`, credits or `/login` notices: DSH has no such
