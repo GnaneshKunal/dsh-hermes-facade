@@ -10,6 +10,7 @@ import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
 import { setupStatusOf } from '../src/hermes/methods.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
+import { installFakeGh } from './fake-gh.mjs'
 
 /**
  * Boot the facade and the gateway on ephemeral ports.
@@ -1984,6 +1985,79 @@ test('Git writes stage and commit through the listener, and refuse while a turn 
     await harness.gateway.close()
     await harness.facade.close()
     rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('Create Pull Request: ship-info, gh-auth and create-pr through the listener, refused while a turn runs', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'hermes-git-pr-route-'))
+  const bare = mkdtempSync(join(tmpdir(), 'hermes-git-pr-route-bare-'))
+  const chatFolder = join(repo, 'project')
+  mkdirSync(chatFolder)
+  const identity = ['-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false']
+  execFileSync('git', ['init', '-q', '--bare'], { cwd: bare })
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo })
+  writeFileSync(join(repo, 'README.md'), 'one\n')
+  execFileSync('git', ['add', '.'], { cwd: repo })
+  execFileSync('git', [...identity, 'commit', '-qm', 'initial'], { cwd: repo })
+  // origin names github.com for gh, but pushes go to a local bare repository.
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/o/r.git'], { cwd: repo })
+  execFileSync('git', ['config', 'remote.origin.pushurl', bare], { cwd: repo })
+  execFileSync('git', ['push', '-q', 'origin', 'main:main'], { cwd: repo })
+  execFileSync('git', ['switch', '-q', '-c', 'feature'], { cwd: repo })
+  writeFileSync(join(repo, 'README.md'), 'two\n')
+  execFileSync('git', [...identity, 'commit', '-qam', 'change readme'], { cwd: repo })
+  const gh = installFakeGh()
+  const harness = await boot({ hostCwd: chatFolder })
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.create', { profile: 'default', cwd: chatFolder })
+      const repoRoot = (await api(harness.base, '/api/fs/git-root?path=' + encodeURIComponent(chatFolder), { cookie })).json.root
+      const enc = encodeURIComponent
+
+      const auth = await api(harness.base, '/api/git/gh-auth?path=' + enc(repoRoot), { cookie })
+      assert.deepEqual(auth.json, { available: true, authenticated: true, host: 'github.com' })
+      const before = await api(harness.base, '/api/git/review/ship-info?path=' + enc(repoRoot), { cookie })
+      assert.equal(before.status, 200)
+      assert.deepEqual(before.json, { ghReady: true, pr: null })
+      const branchRows = (await api(harness.base, '/api/git/branches?path=' + enc(repoRoot), { cookie })).json.branches
+      assert.equal(branchRows.find(row => row.name === 'feature').isDefault, false)
+      // Outside the fence is refused like every Git read.
+      const outside = await api(harness.base, '/api/git/review/ship-info?path=' + enc(bare), { cookie })
+      assert.equal(outside.status, 403)
+
+      harness.host.setTurnDelay(400)
+      await socket.call('prompt.submit', { session_id: 'sess-mock', text: 'hold' })
+      await socket.waitFor(frame => frame.params?.type === 'message.start')
+      const busy = await api(harness.base, '/api/git/review/create-pr', { method: 'POST', cookie, body: { path: repoRoot } })
+      assert.equal(busy.status, 409)
+      assert.equal(gh.calls().filter(call => call.startsWith('pr create')).length, 0)
+      await socket.waitFor(frame => frame.params?.type === 'message.complete')
+
+      const created = await api(harness.base, '/api/git/review/create-pr', { method: 'POST', cookie, body: { path: repoRoot } })
+      assert.equal(created.status, 200)
+      assert.deepEqual(created.json, { ok: true, url: 'https://github.com/o/r/pull/12' })
+      assert.equal(
+        execFileSync('git', ['rev-parse', 'feature'], { cwd: bare, encoding: 'utf8' }).trim(),
+        execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(),
+      )
+
+      writeFileSync(join(gh.dir, 'pr.json'), JSON.stringify({ number: 12, url: 'https://github.com/o/r/pull/12', state: 'OPEN' }))
+      const after = await api(harness.base, '/api/git/review/ship-info?path=' + enc(repoRoot), { cookie })
+      assert.equal(after.json.ghReady, true)
+      assert.equal(after.json.pr.number, 12)
+      assert.equal(after.json.pr.state, 'OPEN')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+    gh.restore()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(bare, { recursive: true, force: true })
   }
 })
 

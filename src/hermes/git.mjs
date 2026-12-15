@@ -8,10 +8,20 @@
  * themselves run with `execFile` (no shell), a timeout, a bounded output buffer
  * and `GIT_OPTIONAL_LOCKS=0`, so a read never writes the index.
  *
- * Writes (stage/unstage/revert/commit/push, branch switch) are deliberately not
- * wired yet: the routes answer a refusal with a reason instead of touching the
- * user's tree. `ship-info` answers no pull request, and `gh-auth` says `gh` is
- * not used here.
+ * Writes (stage/unstage/revert/commit/push, branch switch) name one file or
+ * the current branch, and the HTTP layer refuses them while a turn is running.
+ *
+ * Pull requests go through the host's own GitHub CLI, `gh`, the way the Hermes
+ * host does it. `ship-info` answers `{ghReady, pr}`: `ghReady` is true only
+ * when `gh` is installed and signed in to the host of the repository's remote,
+ * and `pr` is the pull request `gh pr view` finds for the current branch.
+ * `create-pr` pushes the branch, then runs `gh pr create --fill`, so the title
+ * and body come from the branch's commits; Hermex sends only `{path}`
+ * (HermesREST.swift:435) and its confirmation says "This pushes <branch> to
+ * its remote and opens a pull request on GitHub, titled from its commits"
+ * (ChatView.swift:1760). `gh` runs with `execFile`, a
+ * timeout, prompts off, and an environment that cannot point it at another
+ * repository; its error text is redacted before it reaches the phone.
  *
  * Paths in responses are relative to the repository root, as the host's routes
  * return them, and a credential file is filtered from the rows and refused by
@@ -22,6 +32,7 @@
 
 import { execFile } from 'node:child_process'
 import { lstat, readFile, realpath, stat, unlink } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 
 import { isSensitivePath } from './fence.mjs'
@@ -40,6 +51,42 @@ const UNTRACKED_MAX_BYTES = 1024 * 1024
 const ROW_CAP = 500
 /** Refs the routes accept (revisions, branch names); rejects options and globs. */
 const REF_PATTERN = /^[A-Za-z0-9._/@^~{}-]+$/
+
+// Time budget for `create-pr`. Hermex sends that request on its provisioning
+// session, which gives up after 120 s (HermesConnection.swift:58), so the auth
+// check, the push and `gh pr create` together must finish inside it:
+// 10 + 45 + 45 = 100 s, leaving room for the status reads around them.
+
+/** Deadline for one `gh` read (`auth status`, `pr view`); both call the GitHub API. */
+const GH_TIMEOUT_MS = 10_000
+/** Deadline for the push that `create-pr` runs before `gh pr create`. */
+const PR_PUSH_TIMEOUT_MS = 45_000
+/** Deadline for `gh pr create`. */
+const GH_CREATE_TIMEOUT_MS = 45_000
+/** Largest `gh` output kept (a PR view is a few hundred bytes). */
+const GH_MAX_BUFFER = 1024 * 1024
+/** Longest `gh` error text passed on in a refusal detail. */
+const GH_DETAIL_CAP = 600
+/** A remote host name `gh --hostname` may be given; rejects options and paths. */
+const HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/
+
+/**
+ * Environment variables `gh` must not see. `GH_REPO` and `GH_HOST` would point
+ * it at a repository or host other than the fenced one; the editor/browser
+ * variables could start a program; `GH_DEBUG`/`DEBUG` print HTTP traffic.
+ * The auth variables (`GH_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GH_CONFIG_DIR`) stay,
+ * because they are how the host's `gh` signs in.
+ */
+const GH_ENV_DENY = [
+  'GH_REPO', 'GH_HOST', 'GH_BROWSER', 'BROWSER', 'GH_EDITOR', 'GIT_EDITOR', 'VISUAL', 'EDITOR',
+  'GH_DEBUG', 'DEBUG',
+]
+/** Variables whose values are credentials and must never appear in a detail. */
+const TOKEN_ENV = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']
+/** GitHub token formats (classic, OAuth, user-to-server, server, refresh, fine-grained). */
+const TOKEN_PATTERN = /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,})\b/g
+/** A line that names a token variable (gh says which one it used). */
+const TOKEN_NAME_LINE = /\b(?:GH|GITHUB)(?:_ENTERPRISE)?_TOKEN\b/
 
 /** Environment variables that could point git at another tree than the fenced one. */
 const GIT_ENV_DENY = [
@@ -128,8 +175,8 @@ async function gitOut(cwd, args, what) {
  * @param {string} what operation name for the detail.
  * @returns {Promise<string>} stdout.
  */
-async function gitWriteOut(cwd, args, what) {
-  const result = await runGit(cwd, args, { timeout: GIT_WRITE_TIMEOUT_MS })
+async function gitWriteOut(cwd, args, what, timeout = GIT_WRITE_TIMEOUT_MS) {
+  const result = await runGit(cwd, args, { timeout })
   if (result.tooLarge) throw new GitRefusal(413, 'Output too large')
   if (result.code !== 0) throw new GitRefusal(400, 'git ' + what + ' failed')
   return result.stdout
@@ -776,9 +823,10 @@ async function pushTarget(root, branch) {
  * upstream when the branch has no push remote.
  * @param {string} root repository root.
  * @param {Function} [guard] deny predicate.
+ * @param {{timeout?: number}} [options] push deadline (create-pr uses a shorter one).
  * @returns {Promise<{ok: boolean, message: null, status: object|null}>} push result.
  */
-export async function pushRepo(root, guard) {
+export async function pushRepo(root, guard, options = {}) {
   const before = await repoStatus(root, guard)
   if (before === null) throw new GitRefusal(400, 'not a git repository')
   if (before.detached === true) throw new GitRefusal(409, 'Cannot push a detached HEAD')
@@ -790,8 +838,255 @@ export async function pushRepo(root, guard) {
   const args = target === null
     ? ['push', '-u', 'origin', branch + ':' + branch]
     : ['push', target.remote, branch + ':' + target.branch]
-  await gitWriteOut(root, args, 'push')
+  await gitWriteOut(root, args, 'push', options.timeout)
   return { ok: true, message: null, status: await repoStatus(root, guard) }
+}
+
+/**
+ * The environment `gh` runs with: git's (no work-tree redirection, no
+ * prompts), minus the variables in GH_ENV_DENY, with gh's own prompts, pager,
+ * colour and update checks off so a run never waits on a terminal.
+ * @returns {object} environment.
+ */
+function ghEnv() {
+  const env = gitEnv()
+  for (const name of GH_ENV_DENY) delete env[name]
+  env.GH_PROMPT_DISABLED = '1'
+  env.GH_NO_UPDATE_NOTIFIER = '1'
+  env.GH_NO_EXTENSION_UPDATE_NOTIFIER = '1'
+  env.GH_SPINNER_DISABLED = '1'
+  env.GH_PAGER = 'cat'
+  env.PAGER = 'cat'
+  env.NO_COLOR = '1'
+  env.CLICOLOR = '0'
+  return env
+}
+
+/**
+ * Run one `gh` command in the repository. `gh` is found on the host's PATH;
+ * a missing binary is reported, not thrown.
+ * @param {string} cwd repository root.
+ * @param {string[]} args arguments.
+ * @param {number} timeout deadline in milliseconds.
+ * @returns {Promise<{code: number, stdout: string, stderr: string, missing: boolean, timedOut: boolean}>} result.
+ */
+function runGh(cwd, args, timeout) {
+  return new Promise(done => {
+    execFile('gh', args, { cwd, timeout, maxBuffer: GH_MAX_BUFFER, env: ghEnv() }, (error, stdout, stderr) => {
+      const code = error === null ? 0 : (typeof error.code === 'number' ? error.code : 1)
+      done({
+        code,
+        stdout: String(stdout ?? ''),
+        stderr: String(stderr ?? ''),
+        missing: error !== null && error.code === 'ENOENT',
+        timedOut: error !== null && error.killed === true && error.signal !== null,
+      })
+    })
+  })
+}
+
+/**
+ * Make `gh` (or git) error text safe to send to the phone. The values of the
+ * token variables and anything shaped like a GitHub token become
+ * `[redacted]`, a line naming a token variable is dropped (gh says which one
+ * it signed in with), credentials in a URL are removed, the repository root
+ * and home directory are shortened, control characters go, and the text is
+ * capped. The client hides a refusal's detail anyway (HermesGitClient.swift,
+ * `createPullRequest` maps every refusal but "already exists" to
+ * `.pullRequestFailed`), but other clients and the access log may not.
+ * @param {string} text raw output.
+ * @param {string|string[]} [roots] repository root (and its realpath).
+ * @returns {string} redacted text.
+ */
+export function redactGhText(text, roots) {
+  let out = String(text ?? '')
+  for (const name of TOKEN_ENV) {
+    const value = process.env[name]
+    if (typeof value === 'string' && value.length >= 4) out = out.split(value).join('[redacted]')
+  }
+  out = out.replace(TOKEN_PATTERN, '[redacted]')
+  out = out.replace(/\/\/[^/\s@]+@/g, '//')
+  out = out.split('\n').filter(line => !TOKEN_NAME_LINE.test(line)).join('\n')
+  for (const root of [roots].flat()) {
+    if (typeof root === 'string' && root.length > 1) out = out.split(root).join('.')
+  }
+  const home = homedir()
+  if (home.length > 1) out = out.split(home).join('~')
+  out = out.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').trim()
+  return out.length > GH_DETAIL_CAP ? out.slice(0, GH_DETAIL_CAP) + '…' : out
+}
+
+/**
+ * The host name in a git remote URL: `https://host/o/r`, `ssh://git@host:22/o/r`
+ * or the scp form `git@host:o/r`. A local path or `file://` URL has no host.
+ * @param {string} url remote URL.
+ * @returns {string|null} host.
+ */
+export function remoteHostOf(url) {
+  const value = String(url ?? '').trim()
+  let host = null
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(value)) {
+    try {
+      const parsed = new URL(value)
+      if (parsed.protocol !== 'file:') host = parsed.hostname
+    } catch {
+      host = null
+    }
+  } else {
+    const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)/.exec(value)
+    if (scp !== null) host = scp[1]
+  }
+  if (host === null || !HOST_PATTERN.test(host)) return null
+  return host.toLowerCase()
+}
+
+/**
+ * The host `gh` must be signed in to for this repository: the host of the
+ * branch's push remote (same order as pushTarget), else `origin`, else the
+ * first remote that names a host.
+ * @param {string} root repository root.
+ * @param {string|null} branch current branch.
+ * @returns {Promise<string|null>} host, null when no remote names one.
+ */
+async function repositoryHost(root, branch) {
+  const names = []
+  if (typeof branch === 'string' && branch.length > 0) {
+    const target = await pushTarget(root, branch).catch(() => null)
+    if (target !== null) names.push(target.remote)
+  }
+  names.push('origin')
+  const listed = (await runGit(root, ['remote'])).stdout.split('\n').map(name => name.trim()).filter(Boolean)
+  names.push(...listed)
+  for (const name of new Set(names)) {
+    if (name.startsWith('-')) continue
+    const url = (await runGit(root, ['config', '--get', 'remote.' + name + '.url'])).stdout.trim()
+    const host = remoteHostOf(url)
+    if (host !== null) return host
+  }
+  return null
+}
+
+/**
+ * Whether the host's `gh` can act on this repository: installed, and
+ * `gh auth status --hostname <host>` succeeds for the remote's host.
+ * Without a repository the host is github.com.
+ * @param {string|undefined} root repository root (or undefined).
+ * @param {string|null} [branch] current branch.
+ * @returns {Promise<{available: boolean, authenticated: boolean, host: string|null}>} readiness.
+ */
+export async function ghAuthStatus(root, branch = null) {
+  const host = root === undefined ? 'github.com' : await repositoryHost(root, branch)
+  const result = await runGh(root ?? homedir(), ['auth', 'status', '--hostname', host ?? 'github.com'], GH_TIMEOUT_MS)
+  if (result.missing) return { available: false, authenticated: false, host }
+  return { available: true, authenticated: host !== null && result.code === 0, host }
+}
+
+/**
+ * One pull request from `gh pr view --json`, in the shape Hermex reads:
+ * `number` (> 0), `url` (an http(s) link; the app drops any other,
+ * HermesGitClient.swift:433-437) and `state` (`OPEN`/`MERGED`/`CLOSED`).
+ * @param {string} stdout gh JSON.
+ * @returns {object|null} pull request.
+ */
+function pullRequestOf(stdout) {
+  let row
+  try { row = JSON.parse(stdout) } catch { return null }
+  if (row === null || typeof row !== 'object') return null
+  const number = row.number
+  const url = typeof row.url === 'string' ? row.url : ''
+  if (!Number.isInteger(number) || number <= 0 || !/^https?:\/\//.test(url)) return null
+  return {
+    number,
+    url,
+    state: typeof row.state === 'string' ? row.state : null,
+    title: typeof row.title === 'string' ? row.title : null,
+    isDraft: row.isDraft === true,
+    baseRefName: typeof row.baseRefName === 'string' ? row.baseRefName : null,
+    headRefName: typeof row.headRefName === 'string' ? row.headRefName : null,
+  }
+}
+
+/**
+ * What the Git menu needs to show or offer a pull request
+ * (`GET /api/git/review/ship-info`). Hermex reads `ghReady` and `pr`
+ * (HermesGitClient.swift:401-404) and offers "Create Pull Request" only when
+ * `ghReady` is true, `pr` is null, HEAD is not detached and the branches route
+ * marks the current branch `isDefault: false` (GitWorkspaceViewModel.swift:517-522).
+ * `pr` is whatever `gh pr view` finds for the current branch, which may be a
+ * merged or closed one.
+ * @param {string} root repository root.
+ * @returns {Promise<{ghReady: boolean, pr: object|null}>} ship info.
+ */
+export async function shipInfo(root) {
+  const facts = await branchFacts(root)
+  const auth = await ghAuthStatus(root, facts.branch)
+  const ghReady = auth.available && auth.authenticated
+  if (!ghReady || facts.detached || facts.branch === null) return { ghReady, pr: null }
+  const view = await runGh(root, [
+    'pr', 'view', '--json', 'number,url,state,title,isDraft,baseRefName,headRefName',
+  ], GH_TIMEOUT_MS)
+  // "no pull requests found for branch" is a non-zero exit, and so is an API
+  // failure; both read as no pull request.
+  if (view.code !== 0) return { ghReady, pr: null }
+  return { ghReady, pr: pullRequestOf(view.stdout) }
+}
+
+/**
+ * Open a pull request for the current branch (`POST /api/git/review/create-pr`).
+ *
+ * Hermex sends only `{path}` (HermesREST.swift:435), so there is no title,
+ * body, base or draft to pass on: the branch is pushed, then
+ * `gh pr create --fill` titles the pull request from its commits and targets
+ * the repository's default branch, as the confirmation promises. The answer is
+ * `{ok, url}`; the app reads `url` and then reads ship-info again
+ * (HermesGitClient.swift:406-429).
+ *
+ * Refusals: a detached HEAD or the default branch is `409`; `gh` missing, not
+ * signed in, a failed push or a failed `gh pr create` is `400` with a
+ * `gh pr create failed: …` detail. The app looks for "already exists" in that
+ * detail to show the existing pull request (HermesGitClient.swift:415), which
+ * gh's own message carries, so the text is passed on after redactGhText.
+ *
+ * The push uses pushRepo, so the target is the branch's configured push remote
+ * (pushRemote, remote.pushDefault, then its upstream), and a branch with none
+ * is pushed to `origin` with `-u`, which is the push the confirmation names.
+ * @param {string} root repository root.
+ * @param {Function} [guard] deny predicate.
+ * @returns {Promise<{ok: boolean, url: string|null}>} created pull request.
+ */
+export async function createPullRequest(root, guard) {
+  const status = await repoStatus(root, guard)
+  if (status === null) throw new GitRefusal(400, 'not a git repository')
+  if (status.detached === true) throw new GitRefusal(409, 'Cannot open a pull request from a detached HEAD')
+  const branch = status.branch
+  if (typeof branch !== 'string' || branch.length === 0) throw new GitRefusal(409, 'No branch to open a pull request from')
+  if (status.defaultBranch !== null && branch === status.defaultBranch) {
+    throw new GitRefusal(409, 'Cannot open a pull request from the default branch')
+  }
+  const auth = await ghAuthStatus(root, branch)
+  if (!auth.available) throw new GitRefusal(400, 'gh pr create failed: gh is not installed on this host')
+  if (auth.host === null) throw new GitRefusal(400, 'gh pr create failed: this repository has no remote on a GitHub host')
+  if (!auth.authenticated) {
+    throw new GitRefusal(400, 'gh pr create failed: gh is not signed in to ' + auth.host + ' on this host')
+  }
+  try {
+    await pushRepo(root, guard, { timeout: PR_PUSH_TIMEOUT_MS })
+  } catch (error) {
+    if (error instanceof GitRefusal) throw new GitRefusal(error.status, 'gh pr create failed: ' + error.detail)
+    throw error
+  }
+  const result = await runGh(root, ['pr', 'create', '--fill'], GH_CREATE_TIMEOUT_MS)
+  if (result.missing) throw new GitRefusal(400, 'gh pr create failed: gh is not installed on this host')
+  if (result.timedOut) throw new GitRefusal(400, 'gh pr create failed: timed out')
+  if (result.code !== 0) {
+    const real = await realpath(root).catch(() => root)
+    const text = redactGhText(result.stderr.trim().length > 0 ? result.stderr : result.stdout, [root, real])
+    throw new GitRefusal(400, 'gh pr create failed: ' + (text.length > 0 ? text : 'exit ' + result.code))
+  }
+  // gh prints the new pull request's URL as its last stdout line.
+  const url = result.stdout.split('\n').map(line => line.trim()).reverse()
+    .find(line => /^https?:\/\/\S+$/.test(line)) ?? null
+  return { ok: true, url }
 }
 
 /**
