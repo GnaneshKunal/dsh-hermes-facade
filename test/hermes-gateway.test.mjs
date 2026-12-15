@@ -3619,3 +3619,43 @@ test('compressReplyOf maps every DSH /compact outcome', () => {
   })
   assert.deepEqual(compressReplyOf({ result: { kind: 'error', text: '' } }), { status: 'aborted', message: 'Compaction was refused.' })
 })
+
+test('session.compress and command.dispatch reach DSH under a promoted draft id', async () => {
+  const harness = await boot()
+  harness.host.setTurnDelay(5)
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const forwarded = []
+    harness.host.executeCommand = async input => {
+      forwarded.push(input)
+      return { commandId: 'cmd-1', result: { kind: 'success', text: 'Compacted 3 history items (~200 tokens).' } }
+    }
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const draftId = (await socket.call('session.create', { profile: 'default' })).result.session_id
+      // Before its first prompt the draft has no DSH session and no history.
+      const empty = await socket.call('session.compress', { session_id: draftId, profile: 'default' })
+      assert.deepEqual(empty.result, { status: 'compressed', removed: 0, message: 'No compactable history yet.' })
+      assert.equal(forwarded.length, 0)
+
+      await socket.call('prompt.submit', { session_id: draftId, text: 'promote me' })
+      await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      const compressed = await socket.call('session.compress', { session_id: draftId, profile: 'default' })
+      assert.equal(compressed.result.removed, 3)
+      await socket.call('command.dispatch', { name: 'goal', arg: '', session_id: draftId })
+      assert.equal(forwarded.length, 2)
+      for (const call of forwarded) {
+        assert.notEqual(call.sessionId, draftId, 'DSH is addressed by the promoted id')
+        assert.doesNotMatch(call.sessionId, /^dsh-draft-/)
+      }
+      // The phone still hears about it under the id it holds.
+      assert.ok(socket.frames.some(frame => frame.params?.type === 'status.update' && frame.params.session_id === draftId && frame.params.payload.kind === 'compacted'))
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})

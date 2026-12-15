@@ -360,7 +360,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
   async function publishGoalControl(sessionId) {
     if (typeof host?.sessionGoal !== 'function') return
     try {
-      const projection = await host.sessionGoal(sessionId)
+      const projection = await host.sessionGoal(sessions.resolve(sessionId))
       hub.publish('session.control.update', { control: controlOf(projection).control }, sessionId)
     } catch (error) {
       logger.warn?.('hermes-gateway: goal control update failed: ' + String(error?.message ?? error))
@@ -624,7 +624,8 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
           if (translated.refusal !== undefined) throw rpcError(-32000, translated.refusal)
           line = translated.line
         }
-        const execution = await host.executeCommand({ sessionId, line })
+        // DSH knows a promoted draft only by its promoted id.
+        const execution = await host.executeCommand({ sessionId: sessions.resolve(sessionId), line })
         if (execution === undefined) throw rpcError(-32000, 'Unknown command: /' + name)
         const text = typeof execution.result?.text === 'string' ? execution.result.text : ''
         // A command the host refused is a refusal. Answering "exec" would show
@@ -658,6 +659,10 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (focus.length > 0) {
           return { status: 'aborted', message: 'DeepSeek Harness compacts without a focus topic. Send /compress on its own.' }
         }
+        // An unpromoted draft has no DSH session and so no history yet.
+        if (sessions.draft(sessionId) !== undefined && sessions.resolve(sessionId) === sessionId) {
+          return { status: 'compressed', removed: 0, message: 'No compactable history yet.' }
+        }
         // No turn stream is attached to an idle chat, so DSH's own
         // compaction/start and compaction/end never reach the socket here. The
         // bracket is published around the command instead: "Compacting
@@ -666,7 +671,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         hub.publish('status.update', { kind: 'compacting', text: 'Compacting context' }, sessionId)
         let execution
         try {
-          execution = await host.executeCommand({ sessionId, line: '/compact' })
+          // The phone may still hold the draft id of a chat promoted on its
+          // first prompt; DSH knows only the promoted id.
+          execution = await host.executeCommand({ sessionId: sessions.resolve(sessionId), line: '/compact' })
         } finally {
           hub.publish('status.update', { kind: 'compacted', text: 'Context compacted' }, sessionId)
         }
@@ -765,7 +772,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (typeof host?.sessionGoal !== 'function') throw rpcError(-32601, 'session.control.read is not available on this host')
         // The goal only: DSH has no loop or heartbeat domain, so their keys are
         // absent (never empty objects) and the phone offers no Pause/Resume.
-        return controlOf(await host.sessionGoal(sessionId))
+        return controlOf(await host.sessionGoal(sessions.resolve(sessionId)))
       }
       case 'setup.status': {
         // Hermex 2.5.0's session list asks this once per connect, on refresh and
