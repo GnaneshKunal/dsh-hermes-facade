@@ -291,6 +291,28 @@ export function createDshHost({ ctx, logger = console }) {
   }
 
   /**
+   * The built-in MCP manager's server views: the first emission of its
+   * `watch` stream. Undefined when the host has no manager mounted.
+   * @returns {Promise<Array<object>|undefined>} views.
+   */
+  async function mcpViews() {
+    const controller = new AbortController()
+    try {
+      const iterable = await gateway.stream({ namespace: 'mcpManager', method: 'watch', peer, signal: controller.signal, args: {} })
+      const iterator = iterable[Symbol.asyncIterator]()
+      const first = await iterator.next()
+      await iterator.return?.()
+      const value = first.done ? undefined : first.value
+      return Array.isArray(value) ? value : (Array.isArray(value?.value) ? value.value : [])
+    } catch (error) {
+      if (PLUGIN_SERVICE_MISSING_CODES.has(String(error?.code ?? ''))) return undefined
+      throw error
+    } finally {
+      controller.abort()
+    }
+  }
+
+  /**
    * The built-in MCP manager's settings form: its profile entry id, revision,
    * whether the profile takes writes, and its configured `servers` map.
    * Web/Desktop profiles mount the manager as `mcp-manager`; the package docs
@@ -1224,21 +1246,8 @@ export function createDshHost({ ctx, logger = console }) {
      * @returns {Promise<{servers: Array<object>}>} rows, empty when the manager is absent.
      */
     async mcpServers() {
-      const controller = new AbortController()
-      let views
-      try {
-        const iterable = await gateway.stream({ namespace: 'mcpManager', method: 'watch', peer, signal: controller.signal, args: {} })
-        const iterator = iterable[Symbol.asyncIterator]()
-        const first = await iterator.next()
-        await iterator.return?.()
-        const value = first.done ? undefined : first.value
-        views = Array.isArray(value) ? value : (Array.isArray(value?.value) ? value.value : [])
-      } catch (error) {
-        if (PLUGIN_SERVICE_MISSING_CODES.has(String(error?.code ?? ''))) return { servers: [] }
-        throw error
-      } finally {
-        controller.abort()
-      }
+      const views = await mcpViews()
+      if (views === undefined) return { servers: [] }
       const form = await mcpSettingsForm()
       const configured = form?.servers ?? {}
       return {
@@ -1273,7 +1282,10 @@ export function createDshHost({ ctx, logger = console }) {
       if (form === undefined) return { ok: false, status: 404, reason: 'DeepSeek Harness has no built-in MCP manager.' }
       if (form.writable === false) return { ok: false, status: 409, reason: 'This DeepSeek Harness profile is read-only.' }
       if (form.servers[name] === undefined) {
-        return { ok: false, status: 409, reason: 'The server ' + name + ' comes from a plugin: switch it with its plugin.' }
+        const listed = (await mcpViews() ?? []).some(view => view?.name === name && view.configured !== false)
+        return listed
+          ? { ok: false, status: 409, reason: 'The server ' + name + ' comes from a plugin: switch it with its plugin.' }
+          : { ok: false, status: 404, reason: 'There is no MCP server named ' + name + '.' }
       }
       await invoke('settings', 'mutate', {
         ns: form.ns,
@@ -1290,7 +1302,14 @@ export function createDshHost({ ctx, logger = console }) {
      * @returns {Promise<{ok: boolean, tools: Array<{name: string}>, error?: string}>} outcome.
      */
     async probeMcpServer(name) {
-      const result = await invoke('mcpManager', 'probe', { name })
+      let result
+      try {
+        result = await invoke('mcpManager', 'probe', { name })
+      } catch (error) {
+        // An unknown name or a manager that refuses the probe: a failed test,
+        // which Redde shows as the result, not a server error.
+        return { ok: false, tools: [], error: String(error?.message ?? error) }
+      }
       if (result?.ok === true) {
         return { ok: true, tools: (Array.isArray(result.toolNames) ? result.toolNames : []).map(tool => ({ name: String(tool) })) }
       }

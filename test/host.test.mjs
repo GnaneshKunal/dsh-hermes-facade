@@ -104,7 +104,10 @@ function build(existingWorkspaces = {}, options = {}) {
       }
       if (request.namespace === 'settings' && request.method === 'update') return { ns: request.args?.ns }
       if (request.namespace === 'settings' && request.method === 'mutate') return { ns: request.args?.ns }
-      if (request.namespace === 'mcpManager' && request.method === 'probe') return options.mcpProbe
+      if (request.namespace === 'mcpManager' && request.method === 'probe') {
+        if (options.mcpProbe === 'throw') throw new Error('unknown MCP server "' + request.args?.name + '"')
+        return options.mcpProbe
+      }
       if (request.method === 'modelCatalog') {
         if (options.catalogAt === 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
         return options.catalog ?? defaultCatalog()
@@ -1388,7 +1391,10 @@ test('setMcpServerEnabled sets one path through settings/mutate and refuses plug
   assert.deepEqual(await host.setMcpServerEnabled('docs', true), { ok: true })
   const mutate = calls.find(call => call.namespace === 'settings' && call.method === 'mutate')
   assert.deepEqual(mutate.args, { ns: 'mcp-manager', ops: [{ op: 'set', path: ['servers', 'docs', 'enabled'], value: true }], expectedRevision: 4 })
-  const plugin = await host.setMcpServerEnabled('from-plugin', false)
+  const unknown = await host.setMcpServerEnabled('from-plugin', false)
+  assert.equal(unknown.status, 404)
+  const listed = build({}, { settingsDescribe: MCP_SETTINGS, mcpViews: [{ name: 'from-plugin', configured: true, status: { state: 'connected' } }] })
+  const plugin = await listed.host.setMcpServerEnabled('from-plugin', false)
   assert.equal(plugin.ok, false)
   assert.equal(plugin.status, 409)
   const none = build({}, { settingsDescribe: { writable: true, namespaces: [] } })
@@ -1402,6 +1408,8 @@ test('probeMcpServer maps the probe result to Redde\'s test reply', async () => 
   const ok = build({}, { mcpProbe: { ok: true, toolNames: ['search', 'fetch'], truncated: false } })
   assert.deepEqual(await ok.host.probeMcpServer('docs'), { ok: true, tools: [{ name: 'search' }, { name: 'fetch' }] })
   assert.deepEqual(ok.calls.find(call => call.method === 'probe').args, { name: 'docs' })
+  const thrown = build({}, { mcpProbe: 'throw' })
+  assert.deepEqual(await thrown.host.probeMcpServer('nope'), { ok: false, tools: [], error: 'unknown MCP server "nope"' })
   const failed = build({}, { mcpProbe: { ok: false, stage: 'connect', message: 'ECONNREFUSED', durationMs: 12 } })
   assert.deepEqual(await failed.host.probeMcpServer('docs'), { ok: false, tools: [], error: 'ECONNREFUSED' })
 })
