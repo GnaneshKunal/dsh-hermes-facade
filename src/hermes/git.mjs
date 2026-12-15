@@ -819,6 +819,17 @@ async function pushTarget(root, branch) {
 }
 
 /**
+ * The remote a branch's upstream lives on (`branch.<name>.remote`), or null.
+ * @param {string} root repository root.
+ * @param {string} branch local branch name.
+ * @returns {Promise<string|null>} remote name.
+ */
+async function upstreamRemote(root, branch) {
+  const value = (await runGit(root, ['config', '--get', 'branch.' + branch + '.remote'])).stdout.trim()
+  return value.length > 0 && value !== '.' ? value : null
+}
+
+/**
  * Push the current branch to its configured upstream, or set origin as the
  * upstream when the branch has no push remote.
  * @param {string} root repository root.
@@ -1047,9 +1058,11 @@ export async function shipInfo(root) {
  * detail to show the existing pull request (HermesGitClient.swift:415), which
  * gh's own message carries, so the text is passed on after redactGhText.
  *
- * The push uses pushRepo, so the target is the branch's configured push remote
- * (pushRemote, remote.pushDefault, then its upstream), and a branch with none
- * is pushed to `origin` with `-u`, which is the push the confirmation names.
+ * The push picks the remote the way pushRepo does (pushRemote,
+ * remote.pushDefault, then its upstream's remote, else `origin`), but always
+ * sends `<branch>:<branch>`: a branch that tracks the default branch must never
+ * be pushed onto it. A branch not yet tracking that same-named branch gets
+ * `-u`, which is the push the confirmation names.
  * @param {string} root repository root.
  * @param {Function} [guard] deny predicate.
  * @returns {Promise<{ok: boolean, url: string|null}>} created pull request.
@@ -1069,13 +1082,30 @@ export async function createPullRequest(root, guard) {
   if (!auth.authenticated) {
     throw new GitRefusal(400, 'gh pr create failed: gh is not signed in to ' + auth.host + ' on this host')
   }
+  // The pull request's head is always a same-named branch on the push remote,
+  // never the upstream's branch. `git switch -c topic origin/main` tracks
+  // main, and pushRepo's `<branch>:<upstream-branch>` refspec would then push
+  // the topic's commits straight onto main, which is the exact opposite of
+  // opening a pull request. The remote is still chosen the way pushRepo
+  // chooses it (pushRemote, remote.pushDefault, upstream remote, else origin);
+  // only the destination differs. When the upstream is not that same-named
+  // branch, -u re-points it, so the next Pull/Push in the Git menu follows the
+  // pull request's branch, which is what `gh pr create` assumes too.
   try {
-    await pushRepo(root, guard, { timeout: PR_PUSH_TIMEOUT_MS })
+    const target = await pushTarget(root, branch)
+    const remote = target?.remote ?? 'origin'
+    const tracked = target !== null && target.branch === branch && (await upstreamRemote(root, branch)) === remote
+    const args = tracked
+      ? ['push', remote, branch + ':' + branch]
+      : ['push', '-u', remote, branch + ':' + branch]
+    await gitWriteOut(root, args, 'push', PR_PUSH_TIMEOUT_MS)
   } catch (error) {
     if (error instanceof GitRefusal) throw new GitRefusal(error.status, 'gh pr create failed: ' + error.detail)
     throw error
   }
-  const result = await runGh(root, ['pr', 'create', '--fill'], GH_CREATE_TIMEOUT_MS)
+  // --head names the branch just pushed, so gh never infers the head from a
+  // tracking config that points elsewhere.
+  const result = await runGh(root, ['pr', 'create', '--fill', '--head', branch], GH_CREATE_TIMEOUT_MS)
   if (result.missing) throw new GitRefusal(400, 'gh pr create failed: gh is not installed on this host')
   if (result.timedOut) throw new GitRefusal(400, 'gh pr create failed: timed out')
   if (result.code !== 0) {

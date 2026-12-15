@@ -479,7 +479,7 @@ test('create-pr pushes the branch, then runs gh pr create --fill in the reposito
     const create = gh.calls().find(call => call.startsWith('pr create'))
     assert.ok(create)
     const [args, repo, host, prompt, cwd] = create.split('|')
-    assert.equal(args, 'pr create --fill')
+    assert.equal(args, 'pr create --fill --head feature')
     assert.equal(repo, 'GH_REPO=')
     assert.equal(host, 'GH_HOST=')
     assert.equal(prompt, 'PROMPT=1')
@@ -487,6 +487,28 @@ test('create-pr pushes the branch, then runs gh pr create --fill in the reposito
   } finally {
     if (before === undefined) delete process.env.GH_REPO
     else process.env.GH_REPO = before
+    gh.restore()
+    fixture.cleanup()
+  }
+})
+
+test('create-pr never pushes onto the default branch a topic branch tracks', async () => {
+  // `git switch -c feature origin/main` leaves feature tracking main; pushing
+  // to the upstream would land the topic's commits on main.
+  const fixture = githubRepository()
+  const gh = installFakeGh()
+  try {
+    const mainBefore = git(fixture.bare, ['rev-parse', 'main']).trim()
+    git(fixture.root, ['config', 'branch.feature.remote', 'origin'])
+    git(fixture.root, ['config', 'branch.feature.merge', 'refs/heads/main'])
+    const result = await createPullRequest(fixture.root)
+    assert.equal(result.ok, true)
+    assert.equal(git(fixture.bare, ['rev-parse', 'main']).trim(), mainBefore, 'main on the remote is untouched')
+    assert.equal(git(fixture.bare, ['rev-parse', 'feature']).trim(), git(fixture.root, ['rev-parse', 'HEAD']).trim())
+    // -u re-pointed the upstream at the pull request's branch.
+    assert.equal(git(fixture.root, ['config', '--get', 'branch.feature.merge']).trim(), 'refs/heads/feature')
+    assert.ok(gh.calls().some(call => call.startsWith('pr create --fill --head feature|')))
+  } finally {
     gh.restore()
     fixture.cleanup()
   }
