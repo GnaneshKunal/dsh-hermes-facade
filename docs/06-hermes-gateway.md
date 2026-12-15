@@ -128,7 +128,7 @@ refusing it withdraws approvals silently.
 | `session.list` | every facade session in the REST row shape (`id`, `resolved_id`, title, flags, timestamps, model/cwd when known) |
 | `session.most_recent` | no-op acknowledgement |
 | `session.create` | creates a DSH session (optional `cwd`, `model`, `provider`) |
-| `session.resume` | live state only (`messages_omitted`); the transcript is read over REST |
+| `session.resume` | live state only (`messages_omitted`); the transcript is read over REST. An explicit `omit_messages: false` (Redde) carries the newest 500 transcript rows |
 | `session.title` | rename through the facade; omitting `title` reads the current one |
 | `session.branch` | fork through the facade; refused with the host's reason when the session has no completed turn |
 | `session.interrupt` | stops the running turn; answers `{status: interrupted|not_interrupted, interrupted}` |

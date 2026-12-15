@@ -472,7 +472,10 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     onSettled: id => bumpRevision(id),
     logger,
   })
-  const methods = createMethods({ backend, hub, runner, requests, sessions, uploadsDir: uploads, host, bumpRevision, logger })
+  const methods = createMethods({
+    backend, hub, runner, requests, sessions, uploadsDir: uploads, host, bumpRevision, logger,
+    transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
+  })
 
   /**
    * Directories the in-chat Files browser may read.
@@ -1497,6 +1500,19 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     }
 
     if (method === 'GET' && path === '/api/sessions') {
+      sendJson(res, 200, await sessionPage(url))
+      return
+    }
+    // The cross-profile list (Hermes 0.21+): Redde reads it with All Profiles
+    // on (`profile=all`) and for a profile's archived chats. DSH has the one
+    // profile, so `all` and `default` are the ordinary list; any other name has
+    // no sessions.
+    if (method === 'GET' && path === '/api/profiles/sessions') {
+      const profile = url.searchParams.get('profile') ?? 'all'
+      if (profile !== 'all' && profile !== 'default') {
+        sendJson(res, 200, { sessions: [], total: 0, limit: 0, offset: 0, storage: {} })
+        return
+      }
       sendJson(res, 200, await sessionPage(url))
       return
     }

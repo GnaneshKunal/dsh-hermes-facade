@@ -5,6 +5,28 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Fixed
+
+- **Redde can chat on the Hermes listener (`:9121`).** Redde's "Hermes
+  Dashboard" connection speaks the same contract as Hermex 2.x, with three
+  differences that broke it. Hermex's own path is unchanged:
+  - **WebSocket ticket in the query.** Redde opens `/api/ws?ticket=…` with no
+    subprotocol, as stock `hermes serve` accepts it. The facade only read the
+    ticket from `Sec-WebSocket-Protocol`, refused the upgrade with 401, and iOS
+    showed "There was a bad response from the server" on every chat. The
+    subprotocol ticket still wins when both are sent; the query is the
+    fallback. A ticket is single-use and lives 30 s, so one left in a proxy
+    log is already spent.
+  - **Transcript in `session.resume`.** Redde renders a chat from the resume's
+    own rows (`omit_messages: false`), and the reply was always empty. An
+    explicit `false` now carries the same newest-500 rows
+    `GET /api/sessions/{id}/messages` serves. Hermex sends `true` and still
+    gets `messages_omitted`.
+  - **`GET /api/profiles/sessions`** (All Profiles, archived chats) answered
+    404. It now serves the session list for `all` and `default`, and is empty
+    for any other profile.
+
+
 Catch-up with Hermex 2.2–2.5 on the Hermes listener (`:9121`), checked against
 the v2.5.0 client sources.
 

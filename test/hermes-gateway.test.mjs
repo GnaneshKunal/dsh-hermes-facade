@@ -270,6 +270,90 @@ test('a reopened transcript pages over display rows, not raw messages', async ()
 })
 
 
+// Redde opens a chat with session.resume {omit_messages:false} and renders the
+// resume's own rows; Hermex sends omit_messages:true and reads REST instead.
+test('session.resume carries the transcript only when omit_messages is false', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    harness.host.seed('sess-mock', [
+      { type: 'assistant/message', seq: 2, time: Date.now(), data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'hello redde' }] } } },
+      { type: 'tool/call', seq: 3, time: Date.now(), data: { turn: 1, step: 1, callId: 'call-resume-1', name: 'bash', arguments: '{}' } },
+    ])
+    const rest = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=500&offset=0', { cookie })
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const omitted = await socket.call('session.resume', { session_id: 'sess-mock', omit_messages: true })
+      assert.equal(omitted.result.messages_omitted, true)
+      assert.deepEqual(omitted.result.messages, [])
+      const bare = await socket.call('session.resume', { session_id: 'sess-mock' })
+      assert.equal(bare.result.messages_omitted, true)
+      assert.deepEqual(bare.result.messages, [])
+      const full = await socket.call('session.resume', { session_id: 'sess-mock', omit_messages: false })
+      assert.equal(full.result.messages_omitted, false)
+      assert.deepEqual(full.result.messages, rest.json.messages)
+      assert.ok(full.result.messages.some(row => row.role === 'tool' && row.tool_call_id === 'call-resume-1'))
+      assert.equal(full.result.session_id, 'sess-mock')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('profiles/sessions lists the one profile for all and default, nothing for others', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const plain = await api(harness.base, '/api/sessions?order=recent&limit=50', { cookie })
+    const all = await api(harness.base, '/api/profiles/sessions?profile=all&order=recent&limit=50', { cookie })
+    assert.equal(all.status, 200)
+    assert.deepEqual(all.json.sessions.map(row => row.id), plain.json.sessions.map(row => row.id))
+    assert.ok(all.json.sessions.every(row => row.profile === 'default'))
+    const archived = await api(harness.base, '/api/profiles/sessions?profile=default&archived=only&order=recent&limit=100', { cookie })
+    assert.equal(archived.status, 200)
+    assert.ok(archived.json.sessions.every(row => row.archived === true))
+    const other = await api(harness.base, '/api/profiles/sessions?profile=work&order=recent&limit=50', { cookie })
+    assert.equal(other.status, 200)
+    assert.deepEqual(other.json.sessions, [])
+    const anonymous = await api(harness.base, '/api/profiles/sessions?profile=all')
+    assert.equal(anonymous.status, 401)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+// Redde's socket: /api/ws?ticket=… with no subprotocol, as stock hermes serve takes it.
+test('the socket opens with a query-string ticket and no subprotocol', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const mint = async () => (await api(harness.base, '/api/auth/ws-ticket', { method: 'POST', cookie, body: {} })).json.ticket
+    const open = url => new Promise(resolve => {
+      const ws = new WebSocket(url)
+      ws.addEventListener('open', () => resolve({ ws, opened: true }))
+      ws.addEventListener('error', () => resolve({ ws, opened: false }))
+    })
+    const base = harness.base.replace('http://', 'ws://') + '/api/ws'
+    const ticket = await mint()
+    const first = await open(base + '?ticket=' + ticket)
+    assert.equal(first.opened, true)
+    const ready = await new Promise(resolve => first.ws.addEventListener('message', event => resolve(JSON.parse(event.data)), { once: true }))
+    assert.equal(ready.params.type, 'gateway.ready')
+    first.ws.close()
+    // Single use: the same ticket does not open a second socket.
+    assert.equal((await open(base + '?ticket=' + ticket)).opened, false)
+    assert.equal((await open(base + '?ticket=bogus')).opened, false)
+    assert.equal((await open(base)).opened, false)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('sessions REST: list, row, messages and rename', async () => {
   const harness = await boot()
   try {

@@ -159,7 +159,7 @@ export function compressReplyOf(execution) {
  * @param {object} [options.logger] logger.
  * @returns {{dispatch: Function, unavailable: Set<string>}} methods.
  */
-export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, bumpRevision = () => {}, logger = console }) {
+export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, bumpRevision = () => {}, transcript, logger = console }) {
   const unavailable = new Set()
 
   /**
@@ -446,7 +446,21 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         const detail = await detailOf(sessionId)
         // Every attach reads this; an empty list is a clear, so a request that
         // survived a reconnect must be replayed here as well as in the replay.
-        return { ...resumeReplyOf(detail), open_requests: requests.openFor(sessionId) }
+        const reply = { ...resumeReplyOf(detail), open_requests: requests.openFor(sessionId) }
+        // Hermex always sends omit_messages:true and reads the transcript over
+        // REST. Redde (like stock `hermes serve` clients) opens a chat with an
+        // explicit omit_messages:false and renders the resume's own rows, so an
+        // empty list opened every chat blank. Only that explicit false fills it,
+        // with the same newest-500 rows GET /api/sessions/{id}/messages serves.
+        if (p.omit_messages === false && typeof transcript === 'function') {
+          const page = await transcript(sessionId)
+          if (page !== null && Array.isArray(page?.messages)) {
+            reply.messages = page.messages
+            reply.messages_omitted = false
+            reply.message_count = Math.max(reply.message_count, page.messages.length)
+          }
+        }
+        return reply
       }
       case 'session.title': {
         const sessionId = String(p.session_id ?? '')
