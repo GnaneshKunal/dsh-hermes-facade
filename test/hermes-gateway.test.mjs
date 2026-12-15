@@ -2402,6 +2402,108 @@ test('a turn without a usage measurement carries no usage field', async () => {
     await harness.facade.close()
   }
 })
+test('Stop ends a running Task run through its session and keeps the schedule', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'report', schedule: 'every 5m' } })
+    const id = created.json.job_id
+
+    // Idle: the list carries live_execution: null, and Stop is refused honestly.
+    const idle = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(idle.json[0].live_execution, null)
+    const nothing = await api(harness.base, '/api/cron/jobs/' + id + '/cancel?profile=default', { cookie, method: 'POST' })
+    assert.equal(nothing.status, 200)
+    assert.deepEqual(nothing.json, { cancelled: false, detail: 'This Task has no run in progress.' })
+
+    // A run: the delivery's session is running.
+    await api(harness.base, '/api/cron/jobs/' + id + '/trigger', { cookie, method: 'POST', body: {} })
+    const session = (await harness.host.listSessions()).find(row => row.sessionId === 'sess-mock')
+    session.running = true
+    const live = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(live.json[0].live_execution.session_id, 'sess-mock')
+    assert.equal(typeof live.json[0].fire_claim.at, 'string')
+
+    const cancelled = []
+    const cancel = harness.host.cancel.bind(harness.host)
+    harness.host.cancel = async sessionId => {
+      cancelled.push(sessionId)
+      await cancel(sessionId)
+      harness.host.seed(sessionId, [{ type: 'turn/end', seq: 9001, time: Date.now(), data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } }])
+    }
+    const stopped = await api(harness.base, '/api/cron/jobs/' + id + '/cancel?profile=default', { cookie, method: 'POST' })
+    assert.equal(stopped.status, 200)
+    assert.deepEqual(stopped.json, { cancelled: true })
+    assert.deepEqual(cancelled, ['sess-mock'])
+
+    // The schedule stays; the run reads as stopped, with DSH's cause as the reason.
+    const after = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(after.json.length, 1)
+    assert.equal(after.json[0].enabled, true)
+    assert.equal(after.json[0].live_execution, null)
+    assert.equal(after.json[0].last_status, 'cancelled')
+    assert.deepEqual(after.json[0].latest_execution, { status: 'cancelled', error: 'cancelled by the user' })
+    const runs = await api(harness.base, '/api/cron/jobs/' + id + '/runs?limit=100', { cookie })
+    assert.equal(runs.json.runs[0].title, 'CANCELLED · cancelled by the user')
+
+    const missing = await api(harness.base, '/api/cron/jobs/nope/cancel', { cookie, method: 'POST' })
+    assert.equal(missing.status, 404)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a Stop that lands after the run finished does not claim a stop', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'report', schedule: 'every 5m' } })
+    const id = created.json.job_id
+    await api(harness.base, '/api/cron/jobs/' + id + '/trigger', { cookie, method: 'POST', body: {} })
+    const session = (await harness.host.listSessions()).find(row => row.sessionId === 'sess-mock')
+    session.running = true
+    const cancel = harness.host.cancel.bind(harness.host)
+    harness.host.cancel = async sessionId => {
+      await cancel(sessionId)
+      harness.host.seed(sessionId, [{ type: 'turn/end', seq: 9002, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } }])
+    }
+    const stopped = await api(harness.base, '/api/cron/jobs/' + id + '/cancel', { cookie, method: 'POST' })
+    assert.equal(stopped.json.cancelled, true)
+    const after = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(after.json[0].last_status, undefined)
+    assert.equal(after.json[0].latest_execution, undefined)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('Missed runs: catch_up true/null is what DSH does, false is refused by key', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const refused = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'p', schedule: 'every 5m', catch_up: false } })
+    assert.equal(refused.status, 400)
+    assert.match(refused.json.detail, /^catch_up: /)
+    const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'p', schedule: 'every 5m', catch_up: true } })
+    assert.equal(created.status, 200)
+    const id = created.json.job_id
+    // An edit of Missed runs alone answers the job unchanged.
+    const same = await api(harness.base, '/api/cron/jobs/' + id, { cookie, method: 'PUT', body: { updates: { catch_up: null } } })
+    assert.equal(same.status, 200)
+    assert.equal(same.json.job_id, id)
+    const skip = await api(harness.base, '/api/cron/jobs/' + id, { cookie, method: 'PUT', body: { updates: { name: 'X', catch_up: false } } })
+    assert.equal(skip.status, 400)
+    assert.match(skip.json.detail, /^catch_up: /)
+    const listed = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.notEqual(listed.json[0].name, 'X')
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('the Tasks screen lists, edits, runs and deletes schedules', async () => {
   const harness = await boot()
   try {
