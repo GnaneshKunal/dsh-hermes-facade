@@ -76,6 +76,32 @@ function goalLineOf(argument) {
 }
 
 /**
+ * The `setup.status` reply for one DSH model catalog.
+ *
+ * `provider_configured` is reported only when the catalog settles it:
+ * `true` when any provider route is routable, `false` when none is and no
+ * provider failed to list, and absent otherwise. `routableProviders` is DSH's
+ * own answer; a host too old to send it falls back to the provider groups that
+ * list at least one model, which is how DSH derives that field.
+ *
+ * @param {object} catalog `session/modelCatalog` value (`{}` when the read failed).
+ * @returns {{provider_configured?: boolean}} reply.
+ */
+export function setupStatusOf(catalog) {
+  const value = catalog !== null && typeof catalog === 'object' ? catalog : {}
+  let routable
+  if (Array.isArray(value.routableProviders)) {
+    routable = value.routableProviders.filter(id => typeof id === 'string' && id.length > 0)
+  } else if (Array.isArray(value.groups)) {
+    routable = value.groups.filter(group => Array.isArray(group?.models) && group.models.length > 0)
+  }
+  if (routable === undefined) return {}
+  if (routable.length > 0) return { provider_configured: true }
+  const failures = Array.isArray(value.failures) ? value.failures : []
+  return failures.length === 0 ? { provider_configured: false } : {}
+}
+
+/**
  * Create the method table.
  * @param {object} options options.
  * @param {object} options.backend facade client.
@@ -659,6 +685,34 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // The goal only: DSH has no loop or heartbeat domain, so their keys are
         // absent (never empty objects) and the phone offers no Pause/Resume.
         return controlOf(await host.sessionGoal(sessionId))
+      }
+      case 'setup.status': {
+        // Hermex 2.5.0's session list asks this once per connect, on refresh and
+        // on a Profile switch, and shows "No model provider yet. Add an API key
+        // so Hermes can answer." only when the reply says `provider_configured:
+        // false` (`SessionListViewModel.swift:2116-2126`). A missing field shows
+        // nothing, and -32601 stops the reads for this socket.
+        //
+        // DSH answers the question itself: `session/modelCatalog`'s
+        // `routableProviders` lists the provider routes with at least one
+        // available model (session-controller `types.ts` ModelCatalog), and every
+        // DSH provider offers no models until its credential resolves (pi-ai
+        // returns [] on MISSING_CREDENTIAL; the DeepSeek API-key and account
+        // providers return [] when unauthenticated). An empty list is therefore
+        // "no working provider", and a non-empty one is a provider that can
+        // answer. Two cases stay unknown and omit the field rather than guess: a
+        // catalog that could not be read at all, and a catalog with no routable
+        // provider but a provider whose listing failed (it may well have a key).
+        if (typeof host?.models !== 'function') {
+          throw rpcError(-32601, 'setup.status is not available on this host')
+        }
+        const requested = p.profile === undefined || p.profile === null || p.profile === '' ? PROFILE_NAME : String(p.profile)
+        // A Webapp host answers a Profile it does not have with 4001
+        // profile_mismatch; this host has exactly one.
+        if (requested !== PROFILE_NAME) {
+          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + requested + '"')
+        }
+        return setupStatusOf(await host.models())
       }
       case 'plugins.manage': {
         // Hermex 2.1.0 drives Settings -> Server -> Plugins entirely through this

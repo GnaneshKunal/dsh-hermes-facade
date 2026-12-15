@@ -564,6 +564,28 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
           registry.publish(stream, 'title', { session_id: stream.sessionId, title: event.data.title })
         }
         return false
+      case 'compaction/start':
+        // DSH brackets every compaction with a log-only start/end pair
+        // (dsh-compaction `types.ts`: `compaction/start` {compactionId, turn},
+        // `compaction/end` {…, error?}); an automatic one runs inside the open
+        // turn and can keep the model quiet for a minute. The pair is forwarded
+        // as one `compaction` event so the gateway can say "Compacting context"
+        // instead of a run that looks stalled. The Legacy parser ignores an
+        // event it does not know, as it does `usage`.
+        registry.publish(stream, 'compaction', {
+          phase: 'start',
+          ...(typeof event.data.compactionId === 'string' ? { compaction_id: event.data.compactionId } : {}),
+        })
+        return false
+      case 'compaction/end':
+        // `error` is DSH's own error chain for an attempt that did not commit
+        // (dsh-compaction-basic `region.ts`); its absence is a committed summary.
+        registry.publish(stream, 'compaction', {
+          phase: 'end',
+          ...(typeof event.data.compactionId === 'string' ? { compaction_id: event.data.compactionId } : {}),
+          ...(typeof event.data.error === 'string' && event.data.error.length > 0 ? { error: event.data.error } : {}),
+        })
+        return false
       case 'turn/end': {
         // The turn is over and DSH says why. Hermex knows one completion and two
         // failure terminals: `error` (the run failed) and `cancel` (it was
