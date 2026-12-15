@@ -98,6 +98,9 @@ function contentTypeFor(file) {
   return map[ext] ?? 'application/octet-stream'
 }
 
+/** Profile entry id of the deployment default model (`@deepseek-ai/dsh-agent-default-model`). */
+const DEFAULT_MODEL_NS = 'agent-default-model'
+
 /**
  * Effort ids one catalog model advertises.
  * @param {object|undefined} entry catalog model or group model entry.
@@ -285,6 +288,49 @@ export function createDshHost({ ctx, logger = console }) {
    */
   function invoke(namespace, method, args, signal) {
     return gateway.invoke({ namespace, method, args, peer, ...(signal ? { signal } : {}) })
+  }
+
+  /**
+   * The built-in MCP manager's server views: the first emission of its
+   * `watch` stream. Undefined when the host has no manager mounted.
+   * @returns {Promise<Array<object>|undefined>} views.
+   */
+  async function mcpViews() {
+    const controller = new AbortController()
+    try {
+      const iterable = await gateway.stream({ namespace: 'mcpManager', method: 'watch', peer, signal: controller.signal, args: {} })
+      const iterator = iterable[Symbol.asyncIterator]()
+      const first = await iterator.next()
+      await iterator.return?.()
+      const value = first.done ? undefined : first.value
+      return Array.isArray(value) ? value : (Array.isArray(value?.value) ? value.value : [])
+    } catch (error) {
+      if (PLUGIN_SERVICE_MISSING_CODES.has(String(error?.code ?? ''))) return undefined
+      throw error
+    } finally {
+      controller.abort()
+    }
+  }
+
+  /**
+   * The built-in MCP manager's settings form: its profile entry id, revision,
+   * whether the profile takes writes, and its configured `servers` map.
+   * Web/Desktop profiles mount the manager as `mcp-manager`; the package docs
+   * use `mcp`.
+   * @returns {Promise<{ns: string, revision: number|undefined, writable: boolean, servers: object}|undefined>} form.
+   */
+  async function mcpSettingsForm() {
+    const described = await invoke('settings', 'describe', {})
+    const namespaces = Array.isArray(described?.namespaces) ? described.namespaces : []
+    const view = namespaces.find(entry => entry?.ns === 'mcp-manager') ?? namespaces.find(entry => entry?.ns === 'mcp')
+    if (view === undefined) return undefined
+    const servers = view.value?.servers
+    return {
+      ns: view.ns,
+      revision: Number.isSafeInteger(view.revision) ? view.revision : undefined,
+      writable: described?.writable !== false,
+      servers: servers !== null && typeof servers === 'object' && !Array.isArray(servers) ? servers : {},
+    }
   }
 
   /**
@@ -1188,6 +1234,126 @@ export function createDshHost({ ctx, logger = console }) {
         model: acceptedModel,
         ...(acceptedEffort === undefined ? {} : { reasoningEffort: acceptedEffort }),
       }
+    },
+
+    /**
+     * DSH's built-in MCP servers (`@deepseek-ai/dsh-mcp-manager`), as Redde's
+     * Settings -> Agent -> Gateway lists them. Names and live status come from
+     * the manager's `watch` stream (its first emission is the current list);
+     * transport and endpoint come from the manager's settings entry. A server a
+     * plugin registers has no settings entry: it is listed with `plugin` set,
+     * because it switches with its plugin, not here.
+     * @returns {Promise<{servers: Array<object>}>} rows, empty when the manager is absent.
+     */
+    async mcpServers() {
+      const views = await mcpViews()
+      if (views === undefined) return { servers: [] }
+      const form = await mcpSettingsForm()
+      const configured = form?.servers ?? {}
+      return {
+        servers: views.filter(view => typeof view?.name === 'string' && view.configured !== false).map(view => {
+          const entry = configured[view.name]
+          const state = String(view.status?.state ?? '')
+          const row = { name: view.name, status: state }
+          if (entry === undefined) return { ...row, enabled: state !== 'disabled', plugin: 'plugin' }
+          const transport = entry.transport === 'stdio' ? 'stdio' : 'http'
+          return {
+            ...row,
+            transport,
+            enabled: entry.enabled !== false,
+            ...(transport === 'stdio'
+              ? { command: String(entry.command ?? ''), args: Array.isArray(entry.args) ? entry.args.map(String) : [] }
+              : { url: String(entry.url ?? '') }),
+          }
+        }),
+      }
+    },
+
+    /**
+     * Switch one configured built-in MCP server on or off. One path edit
+     * (`servers.<name>.enabled`) through settings/mutate, revision-checked, so
+     * no other field and no redacted secret is rewritten.
+     * @param {string} name server key.
+     * @param {boolean} enabled wanted state.
+     * @returns {Promise<{ok: true}|{ok: false, status: number, reason: string}>} outcome.
+     */
+    async setMcpServerEnabled(name, enabled) {
+      const form = await mcpSettingsForm()
+      if (form === undefined) return { ok: false, status: 404, reason: 'DeepSeek Harness has no built-in MCP manager.' }
+      if (form.writable === false) return { ok: false, status: 409, reason: 'This DeepSeek Harness profile is read-only.' }
+      if (form.servers[name] === undefined) {
+        const listed = (await mcpViews() ?? []).some(view => view?.name === name && view.configured !== false)
+        return listed
+          ? { ok: false, status: 409, reason: 'The server ' + name + ' comes from a plugin: switch it with its plugin.' }
+          : { ok: false, status: 404, reason: 'There is no MCP server named ' + name + '.' }
+      }
+      await invoke('settings', 'mutate', {
+        ns: form.ns,
+        ops: [{ op: 'set', path: ['servers', name, 'enabled'], value: enabled === true }],
+        expectedRevision: form.revision,
+      })
+      return { ok: true }
+    },
+
+    /**
+     * Test one built-in MCP server: connect, list its tools, close, without
+     * touching the live instance (a disabled entry can be tested).
+     * @param {string} name server key.
+     * @returns {Promise<{ok: boolean, tools: Array<{name: string}>, error?: string}>} outcome.
+     */
+    async probeMcpServer(name) {
+      let result
+      try {
+        result = await invoke('mcpManager', 'probe', { name })
+      } catch (error) {
+        // An unknown name or a manager that refuses the probe: a failed test,
+        // which Redde shows as the result, not a server error.
+        return { ok: false, tools: [], error: String(error?.message ?? error) }
+      }
+      if (result?.ok === true) {
+        return { ok: true, tools: (Array.isArray(result.toolNames) ? result.toolNames : []).map(tool => ({ name: String(tool) })) }
+      }
+      return { ok: false, tools: [], error: String(result?.message ?? 'The server did not answer.') }
+    },
+
+    /**
+     * Change the deployment default model: the `agent-default-model` profile
+     * entry new agents start on. Written through the settings service, which
+     * validates the whole Config, refuses a stale revision and persists the
+     * profile patch. The effort is carried over when the new model offers it,
+     * else the model's declared default, else its first level.
+     * @param {object} input input.
+     * @param {string} input.model model id.
+     * @param {string} [input.provider] provider route.
+     * @returns {Promise<{ok: true, provider: string, model: string, reasoningEffort?: string}|{ok: false, reason: string}>} outcome.
+     */
+    async setDefaultModel({ model, provider }) {
+      const request = parseModelRequest(model, provider)
+      if (request.model.length === 0) return { ok: false, reason: 'No model was named.' }
+      const match = catalogModel(await modelCatalog(), request.provider, request.model)
+      if (match === undefined) return { ok: false, reason: 'DeepSeek Harness has no model ' + request.model + '.' }
+      const described = await invoke('settings', 'describe', {})
+      if (described?.writable === false) return { ok: false, reason: 'This DeepSeek Harness profile is read-only.' }
+      const view = (Array.isArray(described?.namespaces) ? described.namespaces : []).find(entry => entry?.ns === DEFAULT_MODEL_NS)
+      if (view === undefined) return { ok: false, reason: 'This DeepSeek Harness has no default-model setting.' }
+      const current = view.value !== null && typeof view.value === 'object' ? view.value : {}
+      const offered = effortIdsOf(match.entry)
+      let reasoningEffort
+      if (offered.length > 0) {
+        const declared = typeof match.entry?.reasoning?.defaultEffort === 'string' && offered.includes(match.entry.reasoning.defaultEffort)
+          ? match.entry.reasoning.defaultEffort
+          : undefined
+        const carried = typeof current.reasoningEffort === 'string' ? coerceEffort(current.reasoningEffort, offered) : undefined
+        reasoningEffort = carried ?? declared ?? offered[0]
+      }
+      await invoke('settings', 'update', {
+        ns: DEFAULT_MODEL_NS,
+        patch: { provider: match.provider, model: match.model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) },
+        expectedRevision: Number.isSafeInteger(view.revision) ? view.revision : undefined,
+      })
+      // The catalog carries the deployment default; the next read must see it.
+      catalogCache = undefined
+      return { ok: true, provider: match.provider, model: match.model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
     },
 
     /**

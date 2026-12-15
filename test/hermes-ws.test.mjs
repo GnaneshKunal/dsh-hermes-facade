@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { acceptUpgrade, GATEWAY_PROTOCOL, splitProtocols, ticketFromProtocols } from '../src/hermes/ws.mjs'
+import { acceptUpgrade, GATEWAY_PROTOCOL, splitProtocols, ticketFromProtocols, ticketFromQuery } from '../src/hermes/ws.mjs'
 
 function listen(handler) {
   return new Promise(resolve => {
@@ -23,6 +23,55 @@ test('subprotocol helpers', () => {
   assert.deepEqual(protocols, ['hermes-gateway-v1', 'hermes-gateway-ticket.abc123'])
   assert.equal(ticketFromProtocols(protocols), 'abc123')
   assert.equal(ticketFromProtocols(['hermes-gateway-v1']), undefined)
+})
+
+test('query ticket helper', () => {
+  assert.equal(ticketFromQuery('/api/ws?ticket=abc123'), 'abc123')
+  assert.equal(ticketFromQuery('/api/ws?x=1&ticket=a%2Bb'), 'a+b')
+  assert.equal(ticketFromQuery('/api/ws?ticket='), undefined)
+  assert.equal(ticketFromQuery('/api/ws'), undefined)
+  assert.equal(ticketFromQuery(undefined), undefined)
+})
+
+// Redde (like stock `hermes serve`) opens /api/ws?ticket=… with no subprotocol.
+test('accepts a query-string ticket with no subprotocol', async () => {
+  const seen = []
+  const { server, port } = await listen(() => ({ authorize: ticket => { seen.push(ticket); return ticket === 'q-1' } }))
+  try {
+    const ws = new WebSocket('ws://127.0.0.1:' + port + '/api/ws?ticket=q-1')
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve)
+      ws.addEventListener('error', reject)
+    })
+    assert.equal(ws.protocol, '')
+    ws.send(JSON.stringify({ echo: true }))
+    const reply = await new Promise((resolve, reject) => {
+      ws.addEventListener('message', event => resolve(JSON.parse(event.data)), { once: true })
+      ws.addEventListener('error', reject)
+    })
+    assert.equal(reply.ticket, 'q-1')
+    assert.equal(reply.protocol, undefined)
+    assert.deepEqual(seen, ['q-1'])
+    ws.close()
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+
+test('the subprotocol ticket wins over a query ticket', async () => {
+  const seen = []
+  const { server, port } = await listen(() => ({ authorize: ticket => { seen.push(ticket); return true } }))
+  try {
+    const ws = new WebSocket('ws://127.0.0.1:' + port + '/api/ws?ticket=from-query', [GATEWAY_PROTOCOL, 'hermes-gateway-ticket.from-protocol'])
+    await new Promise((resolve, reject) => {
+      ws.addEventListener('open', resolve)
+      ws.addEventListener('error', reject)
+    })
+    assert.deepEqual(seen, ['from-protocol'])
+    ws.close()
+  } finally {
+    await new Promise(resolve => server.close(resolve))
+  }
 })
 
 test('accepts the upgrade, echoes the protocol and round-trips frames', async () => {

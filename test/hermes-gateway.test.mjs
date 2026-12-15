@@ -270,6 +270,90 @@ test('a reopened transcript pages over display rows, not raw messages', async ()
 })
 
 
+// Redde opens a chat with session.resume {omit_messages:false} and renders the
+// resume's own rows; Hermex sends omit_messages:true and reads REST instead.
+test('session.resume carries the transcript only when omit_messages is false', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    harness.host.seed('sess-mock', [
+      { type: 'assistant/message', seq: 2, time: Date.now(), data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'hello redde' }] } } },
+      { type: 'tool/call', seq: 3, time: Date.now(), data: { turn: 1, step: 1, callId: 'call-resume-1', name: 'bash', arguments: '{}' } },
+    ])
+    const rest = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=500&offset=0', { cookie })
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const omitted = await socket.call('session.resume', { session_id: 'sess-mock', omit_messages: true })
+      assert.equal(omitted.result.messages_omitted, true)
+      assert.deepEqual(omitted.result.messages, [])
+      const bare = await socket.call('session.resume', { session_id: 'sess-mock' })
+      assert.equal(bare.result.messages_omitted, true)
+      assert.deepEqual(bare.result.messages, [])
+      const full = await socket.call('session.resume', { session_id: 'sess-mock', omit_messages: false })
+      assert.equal(full.result.messages_omitted, false)
+      assert.deepEqual(full.result.messages, rest.json.messages)
+      assert.ok(full.result.messages.some(row => row.role === 'tool' && row.tool_call_id === 'call-resume-1'))
+      assert.equal(full.result.session_id, 'sess-mock')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('profiles/sessions lists the one profile for all and default, nothing for others', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const plain = await api(harness.base, '/api/sessions?order=recent&limit=50', { cookie })
+    const all = await api(harness.base, '/api/profiles/sessions?profile=all&order=recent&limit=50', { cookie })
+    assert.equal(all.status, 200)
+    assert.deepEqual(all.json.sessions.map(row => row.id), plain.json.sessions.map(row => row.id))
+    assert.ok(all.json.sessions.every(row => row.profile === 'default'))
+    const archived = await api(harness.base, '/api/profiles/sessions?profile=default&archived=only&order=recent&limit=100', { cookie })
+    assert.equal(archived.status, 200)
+    assert.ok(archived.json.sessions.every(row => row.archived === true))
+    const other = await api(harness.base, '/api/profiles/sessions?profile=work&order=recent&limit=50', { cookie })
+    assert.equal(other.status, 200)
+    assert.deepEqual(other.json.sessions, [])
+    const anonymous = await api(harness.base, '/api/profiles/sessions?profile=all')
+    assert.equal(anonymous.status, 401)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+// Redde's socket: /api/ws?ticket=… with no subprotocol, as stock hermes serve takes it.
+test('the socket opens with a query-string ticket and no subprotocol', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const mint = async () => (await api(harness.base, '/api/auth/ws-ticket', { method: 'POST', cookie, body: {} })).json.ticket
+    const open = url => new Promise(resolve => {
+      const ws = new WebSocket(url)
+      ws.addEventListener('open', () => resolve({ ws, opened: true }))
+      ws.addEventListener('error', () => resolve({ ws, opened: false }))
+    })
+    const base = harness.base.replace('http://', 'ws://') + '/api/ws'
+    const ticket = await mint()
+    const first = await open(base + '?ticket=' + ticket)
+    assert.equal(first.opened, true)
+    const ready = await new Promise(resolve => first.ws.addEventListener('message', event => resolve(JSON.parse(event.data)), { once: true }))
+    assert.equal(ready.params.type, 'gateway.ready')
+    first.ws.close()
+    // Single use: the same ticket does not open a second socket.
+    assert.equal((await open(base + '?ticket=' + ticket)).opened, false)
+    assert.equal((await open(base + '?ticket=bogus')).opened, false)
+    assert.equal((await open(base)).opened, false)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('sessions REST: list, row, messages and rename', async () => {
   const harness = await boot()
   try {
@@ -821,6 +905,141 @@ test('projects.tree lists the DSH workspaces with their sessions', async () => {
     } finally {
       socket.ws.close()
     }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+// Redde opens a project with projects.project_sessions and reads its lanes
+// from repos[].groups[].sessions; Hermex never calls it.
+test('projects.project_sessions returns the project with its sessions in one lane', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const tree = await socket.call('projects.tree', {})
+      const first = tree.result.projects[0]
+      const reply = await socket.call('projects.project_sessions', { project_id: first.id })
+      const project = reply.result.project
+      assert.equal(project.id, first.id)
+      assert.equal(project.label, first.label)
+      assert.equal(project.isAuto, false)
+      const lane = project.repos[0].groups[0]
+      assert.equal(lane.id, 'main')
+      assert.deepEqual(lane.sessions.map(row => row.id), first.sessionIds)
+      assert.ok(lane.sessions.every(row => row.profile === 'default' && typeof row.id === 'string'))
+      const missing = await socket.call('projects.project_sessions', { project_id: 'no-such-project' })
+      assert.equal(missing.error.code, -32602)
+      const bare = await socket.call('projects.project_sessions', {})
+      assert.equal(bare.error.code, -32602)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+// Redde-only methods: Make Default, slash commands, the slash completion and
+// a clarify answered by method call.
+test('profiles.configure, slash.exec, complete.slash and clarify.respond answer as Redde and Hermex expect', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const made = await socket.call('profiles.configure', { name: 'default', model: 'deepseek-v4-pro', provider: 'deepseek-official' })
+      assert.equal(made.result.applied.model, true)
+      assert.deepEqual(harness.host.defaultModelWrites, [{ provider: 'deepseek-official', model: 'deepseek-v4-pro' }])
+      const unknown = await socket.call('profiles.configure', { name: 'default', model: 'no-such-model', provider: 'deepseek-official' })
+      assert.equal(unknown.error.code, -32000)
+      const other = await socket.call('profiles.configure', { name: 'work', model: 'deepseek-v4-pro' })
+      assert.equal(other.error.code, 4001)
+      const soul = await socket.call('profiles.configure', { name: 'default', soul: 'be terse', enabled_toolsets: ['web'] })
+      assert.deepEqual(soul.result.applied, { soul: false, toolsets: false })
+      assert.equal(harness.host.defaultModelWrites.length, 1)
+
+      // slash.exec runs the line through the host, as command.dispatch does:
+      // Hermex sends "/name args", Redde "name args".
+      const forwarded = []
+      harness.host.executeCommand = async input => {
+        forwarded.push(input)
+        return { commandId: 'cmd-1', result: { kind: 'success', text: 'ran ' + input.line } }
+      }
+      const fromRedde = await socket.call('slash.exec', { session_id: 'sess-mock', command: 'compact now' })
+      assert.deepEqual(fromRedde.result, { type: 'exec', output: 'ran /compact now' })
+      const fromHermex = await socket.call('slash.exec', { session_id: 'sess-mock', command: '/goal ship it' })
+      assert.deepEqual(fromHermex.result, { type: 'exec', output: 'ran /goal ship it' })
+      const bareName = await socket.call('slash.exec', { session_id: 'sess-mock', command: '/help' })
+      assert.deepEqual(bareName.result, { type: 'exec', output: 'ran /help' })
+      assert.deepEqual(forwarded.map(entry => entry.line), ['/compact now', '/goal ship it', '/help'])
+      assert.equal((await socket.call('slash.exec', { session_id: 'sess-mock', command: '/' })).error.code, -32602)
+      assert.equal((await socket.call('slash.exec', { command: '/help' })).error.code, -32602)
+      harness.host.executeCommand = async () => ({ commandId: 'cmd-2', result: { kind: 'error', text: 'Unknown command' } })
+      const refused = await socket.call('slash.exec', { session_id: 'sess-mock', command: '/nope' })
+      assert.equal(refused.error.code, -32000)
+
+      const completion = await socket.call('complete.slash', { text: '/go' })
+      assert.equal(completion.result.replace_from, 1)
+      assert.ok(completion.result.items.some(item => item.text === 'goal' && item.display.startsWith('/goal') && item.kind === 'command'))
+      assert.deepEqual((await socket.call('complete.slash', { text: '/goal some objective' })).result.items, [])
+      assert.deepEqual((await socket.call('complete.slash', { text: 'hello' })).result.items, [])
+
+      const stale = await socket.call('clarify.respond', { session_id: 'sess-mock', request_id: 'no-such-request', answer: 'yes' })
+      assert.equal(stale.result.status, 'expired')
+      const bare = await socket.call('clarify.respond', { session_id: 'sess-mock' })
+      assert.equal(bare.error.code, -32602)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('blueprints and toolsets answer empty, and their writes are refused', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const blueprints = await api(harness.base, '/api/cron/blueprints', { cookie })
+    assert.equal(blueprints.status, 200)
+    assert.deepEqual(blueprints.json, { blueprints: [] })
+    const instantiate = await api(harness.base, '/api/cron/blueprints/instantiate', { method: 'POST', cookie, body: { blueprint: 'x', values: {} } })
+    assert.equal(instantiate.status, 400)
+    const toolsets = await api(harness.base, '/api/tools/toolsets', { cookie })
+    assert.equal(toolsets.status, 200)
+    assert.deepEqual(toolsets.json, [])
+    const toggle = await api(harness.base, '/api/tools/toolsets/web', { method: 'PUT', cookie, body: { enabled: false } })
+    assert.equal(toggle.status, 400)
+    assert.equal((await api(harness.base, '/api/tools/toolsets')).status, 401)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('MCP servers: list, switch and test through the host, behind auth', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const list = await api(harness.base, '/api/mcp/servers', { cookie })
+    assert.equal(list.status, 200)
+    assert.equal(list.json.servers[0].name, 'docs')
+    const off = await api(harness.base, '/api/mcp/servers/docs/enabled', { method: 'PUT', cookie, body: { enabled: false } })
+    assert.equal(off.status, 200)
+    assert.equal((await api(harness.base, '/api/mcp/servers', { cookie })).json.servers[0].enabled, false)
+    const bad = await api(harness.base, '/api/mcp/servers/docs/enabled', { method: 'PUT', cookie, body: { enabled: 'no' } })
+    assert.equal(bad.status, 400)
+    const plugin = await api(harness.base, '/api/mcp/servers/from-plugin/enabled', { method: 'PUT', cookie, body: { enabled: false } })
+    assert.equal(plugin.status, 409)
+    const probe = await api(harness.base, '/api/mcp/servers/docs/test', { method: 'POST', cookie, body: {} })
+    assert.deepEqual(probe.json, { ok: true, tools: [{ name: 'search' }] })
+    assert.equal((await api(harness.base, '/api/mcp/servers/docs/other', { cookie })).status, 404)
+    assert.equal((await api(harness.base, '/api/mcp/servers')).status, 401)
   } finally {
     await harness.gateway.close()
     await harness.facade.close()

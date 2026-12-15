@@ -56,6 +56,19 @@ export function ticketFromProtocols(protocols) {
 }
 
 /**
+ * The ticket the client presented as a `ticket` query parameter, if any.
+ * @param {string|undefined} url request target, e.g. `/api/ws?ticket=…`.
+ * @returns {string|undefined} ticket.
+ */
+export function ticketFromQuery(url) {
+  if (typeof url !== 'string') return undefined
+  const mark = url.indexOf('?')
+  if (mark < 0) return undefined
+  const ticket = new URLSearchParams(url.slice(mark + 1)).get('ticket')
+  return ticket !== null && ticket.length > 0 ? ticket : undefined
+}
+
+/**
  * Pick the protocol to echo: the gateway protocol if it was offered.
  * @param {string[]} protocols offered protocols.
  * @returns {string|undefined} selected protocol.
@@ -310,9 +323,11 @@ export function acceptUpgrade(req, socket, head, options = {}) {
     return undefined
   }
   const offered = splitProtocols(req.headers['sec-websocket-protocol'])
-  // The ticket is only accepted from the subprotocol offer. A query parameter
-  // would put a credential into proxy logs, and the client never sends one.
-  const ticket = ticketFromProtocols(offered)
+  // Hermex presents the ticket in the subprotocol offer. Redde (and stock
+  // `hermes serve`) send it as `?ticket=` with no subprotocol instead. A query
+  // ticket can land in a proxy log, but it is single-use and lives 30 s, so
+  // the subprotocol wins when both are present and the query is the fallback.
+  const ticket = ticketFromProtocols(offered) ?? ticketFromQuery(req.url)
   if (typeof options.authorize === 'function' && options.authorize(ticket, req) !== true) {
     reject(socket, options.rejectStatus ?? 401, 'Unauthorized')
     return undefined

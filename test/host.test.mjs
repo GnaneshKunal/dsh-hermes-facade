@@ -95,6 +95,19 @@ function build(existingWorkspaces = {}, options = {}) {
         if (request.method === 'run') return { id: request.args?.request?.id, status: 'active' }
         if (request.method === 'history') return { id: request.args?.request?.id, records: [] }
       }
+      if (request.namespace === 'settings' && request.method === 'describe') {
+        return options.settingsDescribe ?? {
+          writable: true,
+          hasDocument: true,
+          namespaces: [{ ns: 'agent-default-model', value: { provider: 'p', model: 'm', reasoningEffort: 'off' }, revision: 7 }],
+        }
+      }
+      if (request.namespace === 'settings' && request.method === 'update') return { ns: request.args?.ns }
+      if (request.namespace === 'settings' && request.method === 'mutate') return { ns: request.args?.ns }
+      if (request.namespace === 'mcpManager' && request.method === 'probe') {
+        if (options.mcpProbe === 'throw') throw new Error('unknown MCP server "' + request.args?.name + '"')
+        return options.mcpProbe
+      }
       if (request.method === 'modelCatalog') {
         if (options.catalogAt === 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
         return options.catalog ?? defaultCatalog()
@@ -182,6 +195,11 @@ function build(existingWorkspaces = {}, options = {}) {
         && request.args?.request?.address?.kind === 'session'
         && request.args?.request?.address?.sessionId === 'sub-1') {
         throw new Error('subagent Sessions require their durable parent address')
+      }
+      if (request.namespace === 'mcpManager' && request.method === 'watch') {
+        if (options.mcpMissing === true) return Promise.reject(Object.assign(new Error('no mcpManager'), { code: 'gateway/service-unavailable' }))
+        const views = options.mcpViews ?? []
+        return Promise.resolve((async function* watch() { yield views })())
       }
       if (request.namespace === 'workspace' && request.method === 'follow') {
         const items = Object.entries(existingWorkspaces).map(([path, workspaceId]) => ({
@@ -1309,4 +1327,89 @@ test('the model catalog is read from DSH 0.3 models/catalog, falling back to ses
   const fromSession = await legacy.host.models()
   assert.deepEqual(fromSession.groups.map(group => group.id), twoProviderCatalog().groups.map(group => group.id))
   assert.ok(legacy.calls.some(entry => entry.namespace === 'models' && entry.method === 'catalog'), 'the new address is tried first')
+})
+
+test('setDefaultModel writes agent-default-model through settings/update, carrying the effort', async () => {
+  const { host, calls } = build({}, { catalogAt: 'models' })
+  const outcome = await host.setDefaultModel({ model: 'm', provider: 'p' })
+  assert.deepEqual(outcome, { ok: true, provider: 'p', model: 'm', reasoningEffort: 'off' })
+  const update = calls.find(call => call.namespace === 'settings' && call.method === 'update')
+  assert.deepEqual(update.args, { ns: 'agent-default-model', patch: { provider: 'p', model: 'm', reasoningEffort: 'off' }, expectedRevision: 7 })
+})
+
+test('setDefaultModel refuses an unknown model, a read-only profile and a missing entry without writing', async () => {
+  const unknown = build({}, { catalogAt: 'models' })
+  assert.equal((await unknown.host.setDefaultModel({ model: 'nope', provider: 'p' })).ok, false)
+  const readOnly = build({}, { catalogAt: 'models', settingsDescribe: { writable: false, namespaces: [] } })
+  assert.equal((await readOnly.host.setDefaultModel({ model: 'm', provider: 'p' })).ok, false)
+  const missing = build({}, { catalogAt: 'models', settingsDescribe: { writable: true, namespaces: [] } })
+  assert.equal((await missing.host.setDefaultModel({ model: 'm', provider: 'p' })).ok, false)
+  for (const { calls } of [unknown, readOnly, missing]) {
+    assert.equal(calls.some(call => call.namespace === 'settings' && call.method === 'update'), false)
+  }
+})
+
+const MCP_SETTINGS = {
+  writable: true,
+  hasDocument: true,
+  namespaces: [{
+    ns: 'mcp-manager',
+    revision: 4,
+    value: {
+      servers: {
+        github: { transport: 'stdio', command: 'npx', args: ['-y', 'server-github'], env: { GITHUB_TOKEN: '***' } },
+        docs: { transport: 'streamable-http', url: 'https://docs.example/mcp', enabled: false },
+      },
+    },
+  }],
+}
+
+test('mcpServers lists built-in servers with status, transport and plugin-registered rows', async () => {
+  const { host } = build({}, {
+    settingsDescribe: MCP_SETTINGS,
+    mcpViews: [
+      { name: 'github', configured: true, status: { state: 'connected' } },
+      { name: 'docs', configured: true, status: { state: 'disabled' } },
+      { name: 'from-plugin', configured: true, status: { state: 'connected' } },
+      { name: 'removed', configured: false, status: { state: 'failed', reason: 'cleanup' } },
+    ],
+  })
+  const { servers } = await host.mcpServers()
+  assert.deepEqual(servers, [
+    { name: 'github', status: 'connected', transport: 'stdio', enabled: true, command: 'npx', args: ['-y', 'server-github'] },
+    { name: 'docs', status: 'disabled', transport: 'http', enabled: false, url: 'https://docs.example/mcp' },
+    { name: 'from-plugin', status: 'connected', enabled: true, plugin: 'plugin' },
+  ])
+  // No env, headers or other secret-bearing field reaches the phone.
+  assert.equal(JSON.stringify(servers).includes('GITHUB_TOKEN'), false)
+  const missing = build({}, { mcpMissing: true })
+  assert.deepEqual(await missing.host.mcpServers(), { servers: [] })
+})
+
+test('setMcpServerEnabled sets one path through settings/mutate and refuses plugin servers', async () => {
+  const { host, calls } = build({}, { settingsDescribe: MCP_SETTINGS })
+  assert.deepEqual(await host.setMcpServerEnabled('docs', true), { ok: true })
+  const mutate = calls.find(call => call.namespace === 'settings' && call.method === 'mutate')
+  assert.deepEqual(mutate.args, { ns: 'mcp-manager', ops: [{ op: 'set', path: ['servers', 'docs', 'enabled'], value: true }], expectedRevision: 4 })
+  const unknown = await host.setMcpServerEnabled('from-plugin', false)
+  assert.equal(unknown.status, 404)
+  const listed = build({}, { settingsDescribe: MCP_SETTINGS, mcpViews: [{ name: 'from-plugin', configured: true, status: { state: 'connected' } }] })
+  const plugin = await listed.host.setMcpServerEnabled('from-plugin', false)
+  assert.equal(plugin.ok, false)
+  assert.equal(plugin.status, 409)
+  const none = build({}, { settingsDescribe: { writable: true, namespaces: [] } })
+  assert.equal((await none.host.setMcpServerEnabled('docs', true)).status, 404)
+  const readOnly = build({}, { settingsDescribe: { ...MCP_SETTINGS, writable: false } })
+  assert.equal((await readOnly.host.setMcpServerEnabled('docs', true)).status, 409)
+  assert.equal(calls.filter(call => call.method === 'mutate').length, 1)
+})
+
+test('probeMcpServer maps the probe result to Redde\'s test reply', async () => {
+  const ok = build({}, { mcpProbe: { ok: true, toolNames: ['search', 'fetch'], truncated: false } })
+  assert.deepEqual(await ok.host.probeMcpServer('docs'), { ok: true, tools: [{ name: 'search' }, { name: 'fetch' }] })
+  assert.deepEqual(ok.calls.find(call => call.method === 'probe').args, { name: 'docs' })
+  const thrown = build({}, { mcpProbe: 'throw' })
+  assert.deepEqual(await thrown.host.probeMcpServer('nope'), { ok: false, tools: [], error: 'unknown MCP server "nope"' })
+  const failed = build({}, { mcpProbe: { ok: false, stage: 'connect', message: 'ECONNREFUSED', durationMs: 12 } })
+  assert.deepEqual(await failed.host.probeMcpServer('docs'), { ok: false, tools: [], error: 'ECONNREFUSED' })
 })
