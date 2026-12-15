@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { deliveryTargetsOf, jobOf, parseTiming, runsOf, scheduleDisplayOf, scheduleObjectOf } from '../src/cron.mjs'
+import {
+  cancelPlanOf, checkCatchUp, deliveryTargetsOf, jobOf, liveRunOf, parseTiming, runsOf, scheduleDisplayOf, scheduleObjectOf, stopReasonOf,
+} from '../src/cron.mjs'
 
 test('schedule text parses into DSH-valid timings', () => {
   assert.deepEqual(parseTiming('every 5m'), { kind: 'every', every_seconds: 300 })
@@ -114,4 +116,74 @@ test('delivery targets offer only local', () => {
   const targets = deliveryTargetsOf()
   assert.equal(targets.targets.length, 1)
   assert.equal(targets.targets[0].id, 'local')
+})
+
+test('a fresh-session Task run is live while its session runs, and stoppable', () => {
+  const entry = {
+    id: 's1', kind: 'every', everySeconds: 300, title: 'Report', prompt: 'p', status: 'active',
+    scheduledAt: '2030-01-01T00:10:00.000Z', target: { kind: 'new' },
+    lastDelivery: { scheduledAt: '2030-01-01T00:00:00.000Z', deliveredAt: '2030-01-01T00:05:00.000Z', messageId: 'm1', targetSessionId: 'sess-x' },
+  }
+  const idle = jobOf(entry, { runningSessions: new Set() })
+  // The key is present but null: Hermex then offers Stop/Missed runs, idle.
+  assert.equal(Object.hasOwn(idle, 'live_execution'), true)
+  assert.equal(idle.live_execution, null)
+  assert.equal(idle.fire_claim, undefined)
+  assert.deepEqual(cancelPlanOf(entry, new Set()), { refusal: 'This Task has no run in progress.' })
+
+  const running = new Set(['sess-x'])
+  assert.deepEqual(liveRunOf(entry, running), { sessionId: 'sess-x', startedAt: '2030-01-01T00:05:00.000Z', shared: false })
+  const live = jobOf(entry, { runningSessions: running })
+  assert.deepEqual(live.live_execution, { session_id: 'sess-x', started_at: '2030-01-01T00:05:00.000Z' })
+  assert.deepEqual(live.fire_claim, { at: '2030-01-01T00:05:00.000Z' })
+  assert.deepEqual(cancelPlanOf(entry, running), { sessionId: 'sess-x' })
+
+  // Without the list's session facts (a mutation reply) the key is absent.
+  assert.equal(Object.hasOwn(jobOf(entry), 'live_execution'), false)
+
+  // A verified stop reports cancelled with its reason once the run has ended.
+  const stopped = jobOf(entry, { runningSessions: new Set(), stop: { status: 'cancelled', reason: 'cancelled by the user' } })
+  assert.equal(stopped.last_status, 'cancelled')
+  assert.deepEqual(stopped.latest_execution, { status: 'cancelled', error: 'cancelled by the user' })
+  const finished = jobOf(entry, { runningSessions: new Set(), stop: { status: 'finished' } })
+  assert.equal(finished.last_status, undefined)
+  assert.equal(finished.latest_execution, undefined)
+})
+
+test('a shared-session Task run is reported live but never cancelled', () => {
+  const entry = {
+    id: 's2', kind: 'every', everySeconds: 300, title: 'Chat', prompt: 'p', status: 'active',
+    scheduledAt: '2030-01-01T00:10:00.000Z', target: { kind: 'session', sessionId: 'chat-1' }, executionActive: true,
+    lastDelivery: { scheduledAt: '2030-01-01T00:00:00.000Z', deliveredAt: '2030-01-01T00:05:00.000Z', messageId: 'm1', targetSessionId: 'chat-1' },
+  }
+  const running = new Set(['chat-1'])
+  assert.notEqual(jobOf(entry, { runningSessions: running }).live_execution, null)
+  const plan = cancelPlanOf(entry, running)
+  assert.equal(plan.sessionId, undefined)
+  assert.match(plan.refusal, /shared DSH session/)
+  // Running alone (no executionActive) is the chat's own turn, not the Task's.
+  assert.equal(liveRunOf({ ...entry, executionActive: undefined }, running), null)
+})
+
+test('stop reasons and the stopped run history label', () => {
+  assert.equal(stopReasonOf({ kind: 'user' }), 'cancelled by the user')
+  assert.equal(stopReasonOf({ kind: 'hook', reason: 'budget' }), 'cancelled by a hook: budget')
+  assert.equal(stopReasonOf({ kind: 'disposed' }), 'the agent was shut down')
+  assert.equal(stopReasonOf(undefined), 'cancelled')
+  const page = { records: [
+    { scheduledAt: '2030-01-01T00:00:00Z', deliveredAt: '2030-01-01T00:00:00Z', messageId: 'a', targetSessionId: 'sess-a' },
+    { scheduledAt: '2030-01-02T00:00:00Z', deliveredAt: '2030-01-02T00:00:00Z', messageId: 'b', targetSessionId: 'sess-b' },
+  ] }
+  const runs = runsOf(page, new Map([['sess-b', { status: 'cancelled', reason: 'cancelled by the user' }]])).runs
+  assert.equal(runs[0].id, 'sess-b')
+  assert.equal(runs[0].title, 'CANCELLED · cancelled by the user')
+  assert.equal(runs[1].title, undefined)
+})
+
+test('catch_up: true and null match DSH, false is refused by key', () => {
+  assert.doesNotThrow(() => checkCatchUp({}))
+  assert.doesNotThrow(() => checkCatchUp({ catch_up: true }))
+  assert.doesNotThrow(() => checkCatchUp({ catch_up: null }))
+  assert.throws(() => checkCatchUp({ catch_up: false }), error => error.status === 400 && /^catch_up: /.test(error.detail))
+  assert.throws(() => checkCatchUp({ catch_up: 'yes' }), /catch_up must be/)
 })

@@ -9,6 +9,7 @@ import { createFacadeServer } from '../src/server.mjs'
 import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
 import { compressReplyOf, setupStatusOf } from '../src/hermes/methods.mjs'
+import { openTurnOf } from '../src/hermes/foreign.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
 import { installFakeGh } from './fake-gh.mjs'
 
@@ -2402,6 +2403,108 @@ test('a turn without a usage measurement carries no usage field', async () => {
     await harness.facade.close()
   }
 })
+test('Stop ends a running Task run through its session and keeps the schedule', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'report', schedule: 'every 5m' } })
+    const id = created.json.job_id
+
+    // Idle: the list carries live_execution: null, and Stop is refused honestly.
+    const idle = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(idle.json[0].live_execution, null)
+    const nothing = await api(harness.base, '/api/cron/jobs/' + id + '/cancel?profile=default', { cookie, method: 'POST' })
+    assert.equal(nothing.status, 200)
+    assert.deepEqual(nothing.json, { cancelled: false, detail: 'This Task has no run in progress.' })
+
+    // A run: the delivery's session is running.
+    await api(harness.base, '/api/cron/jobs/' + id + '/trigger', { cookie, method: 'POST', body: {} })
+    const session = (await harness.host.listSessions()).find(row => row.sessionId === 'sess-mock')
+    session.running = true
+    const live = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(live.json[0].live_execution.session_id, 'sess-mock')
+    assert.equal(typeof live.json[0].fire_claim.at, 'string')
+
+    const cancelled = []
+    const cancel = harness.host.cancel.bind(harness.host)
+    harness.host.cancel = async sessionId => {
+      cancelled.push(sessionId)
+      await cancel(sessionId)
+      harness.host.seed(sessionId, [{ type: 'turn/end', seq: 9001, time: Date.now(), data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } }])
+    }
+    const stopped = await api(harness.base, '/api/cron/jobs/' + id + '/cancel?profile=default', { cookie, method: 'POST' })
+    assert.equal(stopped.status, 200)
+    assert.deepEqual(stopped.json, { cancelled: true })
+    assert.deepEqual(cancelled, ['sess-mock'])
+
+    // The schedule stays; the run reads as stopped, with DSH's cause as the reason.
+    const after = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(after.json.length, 1)
+    assert.equal(after.json[0].enabled, true)
+    assert.equal(after.json[0].live_execution, null)
+    assert.equal(after.json[0].last_status, 'cancelled')
+    assert.deepEqual(after.json[0].latest_execution, { status: 'cancelled', error: 'cancelled by the user' })
+    const runs = await api(harness.base, '/api/cron/jobs/' + id + '/runs?limit=100', { cookie })
+    assert.equal(runs.json.runs[0].title, 'CANCELLED · cancelled by the user')
+
+    const missing = await api(harness.base, '/api/cron/jobs/nope/cancel', { cookie, method: 'POST' })
+    assert.equal(missing.status, 404)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a Stop that lands after the run finished does not claim a stop', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'report', schedule: 'every 5m' } })
+    const id = created.json.job_id
+    await api(harness.base, '/api/cron/jobs/' + id + '/trigger', { cookie, method: 'POST', body: {} })
+    const session = (await harness.host.listSessions()).find(row => row.sessionId === 'sess-mock')
+    session.running = true
+    const cancel = harness.host.cancel.bind(harness.host)
+    harness.host.cancel = async sessionId => {
+      await cancel(sessionId)
+      harness.host.seed(sessionId, [{ type: 'turn/end', seq: 9002, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } }])
+    }
+    const stopped = await api(harness.base, '/api/cron/jobs/' + id + '/cancel', { cookie, method: 'POST' })
+    assert.equal(stopped.json.cancelled, true)
+    const after = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.equal(after.json[0].last_status, undefined)
+    assert.equal(after.json[0].latest_execution, undefined)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('Missed runs: catch_up true/null is what DSH does, false is refused by key', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const refused = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'p', schedule: 'every 5m', catch_up: false } })
+    assert.equal(refused.status, 400)
+    assert.match(refused.json.detail, /^catch_up: /)
+    const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'p', schedule: 'every 5m', catch_up: true } })
+    assert.equal(created.status, 200)
+    const id = created.json.job_id
+    // An edit of Missed runs alone answers the job unchanged.
+    const same = await api(harness.base, '/api/cron/jobs/' + id, { cookie, method: 'PUT', body: { updates: { catch_up: null } } })
+    assert.equal(same.status, 200)
+    assert.equal(same.json.job_id, id)
+    const skip = await api(harness.base, '/api/cron/jobs/' + id, { cookie, method: 'PUT', body: { updates: { name: 'X', catch_up: false } } })
+    assert.equal(skip.status, 400)
+    assert.match(skip.json.detail, /^catch_up: /)
+    const listed = await api(harness.base, '/api/cron/jobs', { cookie })
+    assert.notEqual(listed.json[0].name, 'X')
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('the Tasks screen lists, edits, runs and deletes schedules', async () => {
   const harness = await boot()
   try {
@@ -2616,6 +2719,33 @@ test('Memory saves honour overwrite:false', async () => {
     assert.deepEqual(created.json, { ok: true })
     assert.equal(readFileSync(join(harness.dir, 'AGENTS.md'), 'utf8'), 'first memory\n')
     assert.equal(statSync(join(harness.dir, 'AGENTS.md')).mode & 0o777, 0o600)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('the 24-hour Usage window passes days=1 to every read', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const seen = []
+    const usageReport = harness.host.usageReport.bind(harness.host)
+    harness.host.usageReport = async days => { seen.push(days); return usageReport(days) }
+    const usage = await api(harness.base, '/api/analytics/usage?days=1&profile=default', { cookie })
+    assert.equal(usage.status, 200)
+    assert.equal(usage.json.period_days, 1)
+    const models = await api(harness.base, '/api/analytics/models?days=1&profile=default', { cookie })
+    assert.equal(models.json.period_days, 1)
+    assert.deepEqual(seen, [1, 1])
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const counts = await socket.call('insights.get', { days: 1, profile: 'default' })
+      assert.deepEqual(counts.result, { messages: 0 })
+    } finally {
+      socket.ws.close()
+    }
   } finally {
     await harness.gateway.close()
     await harness.facade.close()
@@ -3870,6 +4000,514 @@ test('session.compress and command.dispatch reach DSH under a promoted draft id'
       }
       // The phone still hears about it under the id it holds.
       assert.ok(socket.frames.some(frame => frame.params?.type === 'status.update' && frame.params.session_id === draftId && frame.params.payload.kind === 'compacted'))
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+// ---- turns another client starts (Hermex #1881) ----------------------------
+
+/**
+ * Wait until a condition holds.
+ * @param {() => boolean} condition test.
+ * @param {string} message failure message.
+ * @param {number} [timeoutMs] deadline.
+ * @returns {Promise<void>} resolves once it holds.
+ */
+async function waitUntil(condition, message, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error('timed out: ' + message)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+/**
+ * Drive one turn on a DSH session the way DSH does when another client (its
+ * web UI, the CLI, another phone) prompts it: the prompt is appended to the
+ * log before its event reaches followers.
+ * @param {object} host mock host.
+ * @param {string} sessionId DSH session id.
+ * @param {object} [options] options.
+ * @param {number} [options.turn] DSH turn number.
+ * @param {string|null} [options.prompt] user prompt, or null for a turn without one.
+ * @returns {object} steps.
+ */
+function otherClientTurn(host, sessionId, { turn = 7, prompt = 'from the web UI' } = {}) {
+  const push = item => host.pushFrame(sessionId, item)
+  const event = (type, data) => push({ type: 'event', event: { type, seq: host.nextSeq(), time: Date.now(), data } })
+  return {
+    start() {
+      event('turn/start', { turn })
+      if (prompt !== null) {
+        const userMessage = { type: 'user/message', seq: host.nextSeq(), time: Date.now(), data: { content: [{ type: 'text', text: prompt }] } }
+        host.seed(sessionId, [userMessage])
+        push({ type: 'event', event: userMessage })
+      }
+    },
+    text(text) { push({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', text } } }) },
+    reasoning(text) { push({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'reasoning-delta', text } } }) },
+    tool(callId) {
+      event('tool/call', { turn, step: 1, callId, name: 'bash', arguments: '{"command":"ls"}' })
+      event('tool/result', { turn, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: 'README.md' }] } })
+    },
+    end(reason = { kind: 'completed' }) { event('turn/end', { turn, reason }) },
+  }
+}
+
+/** The event frames of one type a socket saw for a session. */
+function eventsOf(socket, type, sessionId) {
+  return socket.frames.filter(frame => frame.method === 'event' && frame.params?.type === type
+    && (sessionId === undefined || frame.params.session_id === sessionId))
+}
+
+test('an open chat shows a turn another client started and ends it when DSH does', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const resumed = await socket.call('session.resume', { session_id: 'sess-mock' })
+      assert.equal(resumed.result.running, false)
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+
+      const turn = otherClientTurn(harness.host, 'sess-mock')
+      turn.start()
+      const started = await socket.waitFor(frame => frame.params?.type === 'message.start')
+      assert.equal(started.params.session_id, 'sess-mock')
+      // A turn_id makes the client wait for session.info {running:false} too
+      // (HermesChatTurnCoordinator.swift:995).
+      assert.equal(started.params.payload.turn_id, 'sess-mock:7')
+      assert.equal(started.params.payload.role, 'assistant')
+      const running = eventsOf(socket, 'session.info', 'sess-mock').find(frame => frame.params.payload.running === true)
+      assert.ok(running && running.params.seq < started.params.seq, 'running info comes before message.start')
+      assert.ok(Number.isFinite(running.params.payload.turn_started_at))
+      // The client reads the newest rows once at message.start to find the
+      // prompt (showSavedPrompt); DSH has appended it by then.
+      const page = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=50&offset=0', { cookie })
+      assert.ok(page.json.messages.some(row => row.role === 'user' && JSON.stringify(row.content).includes('from the web UI')),
+        'the prompt row is in the transcript when message.start arrives')
+      // The prompt itself is never put in a frame.
+      assert.equal(JSON.stringify(socket.frames).includes('from the web UI'), false)
+
+      const live = await socket.call('session.active_list', {})
+      assert.deepEqual(live.result.sessions, [{ session_key: 'sess-mock', status: 'streaming' }])
+
+      turn.reasoning('thinking ')
+      turn.text('Hello ')
+      turn.tool('foreign-tool-1')
+      turn.text('world')
+      turn.end()
+      const complete = await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      assert.equal(complete.params.payload.status, 'complete')
+      assert.equal(complete.params.payload.text, 'Hello world')
+      const stopped = await socket.waitFor(frame => frame.params?.type === 'session.info' && frame.params.payload?.running === false)
+      assert.ok(stopped.params.seq > complete.params.seq)
+      assert.deepEqual(eventsOf(socket, 'message.delta', 'sess-mock').map(frame => frame.params.payload.text), ['Hello ', 'world'])
+      assert.deepEqual(eventsOf(socket, 'reasoning.delta', 'sess-mock').map(frame => frame.params.payload.text), ['thinking '])
+      const toolStart = eventsOf(socket, 'tool.start', 'sess-mock')[0]
+      assert.deepEqual(toolStart.params.payload, { name: 'bash', args: { command: 'ls' }, tool_id: 'foreign-tool-1' })
+      const toolDone = eventsOf(socket, 'tool.complete', 'sess-mock')[0]
+      assert.equal(toolDone.params.payload.name, 'bash')
+      assert.equal(toolDone.params.payload.result, 'README.md')
+      assert.equal(eventsOf(socket, 'message.start').length, 1)
+      const idle = await socket.call('session.active_list', {})
+      assert.deepEqual(idle.result.sessions, [])
+
+      // The whole turn is in the replay ring for a screen that reattaches.
+      const replay = (await socket.call('session.events.since', { session_id: 'sess-mock', last_seen: running.params.seq - 1 })).result
+      assert.equal(replay.truncated, false)
+      assert.deepEqual(replay.events.map(event => event.type).filter(type => type !== 'session.usage'), [
+        'session.info', 'message.start', 'reasoning.delta', 'message.delta', 'tool.start', 'tool.complete',
+        'message.delta', 'message.complete', 'session.info',
+      ])
+    } finally {
+      socket.ws.close()
+    }
+    await waitUntil(() => harness.host.followers('sess-mock') === 0, 'a closed socket stops following')
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a session no socket has open is not followed', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.list', {})
+      const turn = otherClientTurn(harness.host, 'sess-mock')
+      turn.start()
+      turn.text('unseen')
+      turn.end()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      assert.equal(harness.host.followers('sess-mock'), 0)
+      assert.equal(eventsOf(socket, 'message.start').length, 0)
+      assert.equal(eventsOf(socket, 'message.delta').length, 0)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test("the phone's own turn on a followed chat is streamed once", async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.resume', { session_id: 'sess-mock' })
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+      for (const text of ['first', 'second']) {
+        const submitted = await socket.call('prompt.submit', { session_id: 'sess-mock', text })
+        assert.equal(submitted.result.status, 'streaming')
+        await socket.waitFor(frame => frame.params?.type === 'message.complete'
+          && frame.params.payload?.text?.includes('Echo: ' + text))
+        await waitUntil(() => !harness.gateway.runner.isRunning('sess-mock'), 'the turn settles')
+      }
+      await new Promise(resolve => setTimeout(resolve, 50))
+      assert.equal(eventsOf(socket, 'message.start').length, 2, 'one message.start per own turn')
+      assert.equal(eventsOf(socket, 'message.complete').length, 2)
+      assert.deepEqual(eventsOf(socket, 'message.delta').map(frame => frame.params.payload.text),
+        ['Echo: ', 'first ', 'Echo: ', 'second '])
+      assert.equal(eventsOf(socket, 'message.start').some(frame => frame.params.payload.turn_id !== undefined), false)
+
+      // A turn another client starts right after is still shown.
+      const turn = otherClientTurn(harness.host, 'sess-mock', { turn: 3 })
+      turn.start()
+      turn.text('third')
+      turn.end()
+      const foreignStart = await socket.waitFor(frame => frame.params?.type === 'message.start' && frame.params.payload?.turn_id === 'sess-mock:3')
+      assert.ok(foreignStart)
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.text === 'third')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test("a promoted draft chat shows another client's turn under the draft id", async () => {
+  const harness = await boot()
+  harness.host.setTurnDelay(300)
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const draft = (await socket.call('session.create', { profile: 'default' })).result.session_id
+      assert.match(draft, /^dsh-draft-/)
+      await socket.call('prompt.submit', { session_id: draft, text: 'hello' })
+      const active = await socket.call('session.active_list', {})
+      const stored = active.result.sessions.map(row => row.session_key).find(key => key !== draft)
+      assert.ok(stored, 'the draft was promoted')
+      await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      await waitUntil(() => !harness.gateway.runner.isRunning(draft), 'the own turn settles')
+      await waitUntil(() => harness.host.followers(stored) === 1, 'the promoted chat is followed')
+      assert.equal(eventsOf(socket, 'message.start').length, 1, 'the own turn was not shown twice')
+
+      const turn = otherClientTurn(harness.host, stored, { turn: 2, prompt: 'from the CLI' })
+      turn.start()
+      turn.text('cli reply')
+      turn.end()
+      const complete = await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.text === 'cli reply')
+      assert.equal(complete.params.session_id, draft, 'frames speak the id the phone holds')
+      assert.equal(eventsOf(socket, 'message.start', stored).length, 0)
+      assert.equal(eventsOf(socket, 'message.start', draft).length, 2)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a foreign turn ends with the outcome DSH gives it', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.resume', { session_id: 'sess-mock' })
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+      const stoppedTurn = otherClientTurn(harness.host, 'sess-mock', { turn: 1 })
+      stoppedTurn.start()
+      stoppedTurn.text('partial')
+      stoppedTurn.end({ kind: 'aborted', reason: { kind: 'user' } })
+      const cancelled = await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      assert.deepEqual(cancelled.params.payload, { status: 'interrupted', text: 'partial' })
+
+      const failedTurn = otherClientTurn(harness.host, 'sess-mock', { turn: 2 })
+      failedTurn.start()
+      failedTurn.end({ kind: 'error', error: { message: 'provider down', code: 'UNKNOWN' } })
+      // Announced on its prompt, so it is shown and ended even with no output.
+      const failed = await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.status === 'error')
+      assert.match(failed.params.payload.text, /provider down/)
+      assert.equal(eventsOf(socket, 'session.info').filter(frame => frame.params.payload.running === false).length, 2)
+
+      // A turn with no prompt (a goal round, a scheduled task) starts on its
+      // first output, and the client finds no prompt to show.
+      const unprompted = otherClientTurn(harness.host, 'sess-mock', { turn: 3, prompt: null })
+      unprompted.start()
+      await new Promise(resolve => setTimeout(resolve, 50))
+      assert.equal(eventsOf(socket, 'message.start').length, 2, 'nothing is shown before the turn has output')
+      unprompted.text('round two')
+      unprompted.end()
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.text === 'round two')
+      assert.equal(eventsOf(socket, 'message.start').length, 3)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a foreign turn that is already running when the chat opens is adopted and ended', async () => {
+  const harness = await boot()
+  try {
+    const turn = otherClientTurn(harness.host, 'sess-mock', { turn: 4 })
+    turn.start()
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.resume', { session_id: 'sess-mock' })
+      // The resume snapshot began the turn on the client, so only the running
+      // info is repeated: a message.start would end that turn and begin another.
+      const running = await socket.waitFor(frame => frame.params?.type === 'session.info' && frame.params.payload?.running === true)
+      assert.equal(running.params.session_id, 'sess-mock')
+      turn.text('rest of the reply')
+      turn.end()
+      const complete = await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      assert.equal(complete.params.payload.text, 'rest of the reply')
+      await socket.waitFor(frame => frame.params?.type === 'session.info' && frame.params.payload?.running === false)
+      assert.equal(eventsOf(socket, 'message.start').length, 0)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a reconnect mid-way through a foreign turn replays it to its end', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const first = await openSocket(harness.base, cookie)
+    await first.waitFor(frame => frame.params?.type === 'gateway.ready')
+    await first.call('session.resume', { session_id: 'sess-mock' })
+    await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+    const turn = otherClientTurn(harness.host, 'sess-mock', { turn: 5 })
+    turn.start()
+    turn.text('before ')
+    const delta = await first.waitFor(frame => frame.params?.type === 'message.delta')
+    const cursor = delta.params.seq
+    first.ws.close()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    // Nobody holds the chat now, but the follower stays until DSH ends the turn
+    // so its end still reaches the ring.
+    assert.equal(harness.host.followers('sess-mock'), 1)
+    turn.text('after')
+    turn.end()
+    await waitUntil(() => harness.host.followers('sess-mock') === 0, 'the follower stops once the turn ends')
+
+    const second = await openSocket(harness.base, cookie)
+    try {
+      await second.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const replay = (await second.call('session.events.since', { session_id: 'sess-mock', last_seen: cursor })).result
+      assert.equal(replay.truncated, false)
+      assert.deepEqual(replay.events.map(event => event.type).filter(type => type !== 'session.usage'),
+        ['message.delta', 'message.complete', 'session.info'])
+      assert.equal(replay.events.find(event => event.type === 'message.complete').payload.text, 'before after')
+      assert.equal(replay.events.at(-1).payload.running, false)
+    } finally {
+      second.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a prompt sent during a foreign turn waits for it, and Stop cancels it in DSH', async () => {
+  const harness = await boot()
+  const cancelled = []
+  const cancel = harness.host.cancel.bind(harness.host)
+  harness.host.cancel = async sessionId => { cancelled.push(sessionId); return cancel(sessionId) }
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.resume', { session_id: 'sess-mock' })
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+      const turn = otherClientTurn(harness.host, 'sess-mock', { turn: 6 })
+      turn.start()
+      await socket.waitFor(frame => frame.params?.type === 'message.start')
+      const before = harness.host.lastPrompt()
+      const queued = await socket.call('prompt.submit', { session_id: 'sess-mock', text: 'after the web turn' })
+      assert.equal(queued.result.status, 'queued')
+      assert.equal(harness.host.lastPrompt(), before, 'the prompt is not sent into the running turn')
+
+      // DSH ends the other turn; the queued prompt runs after it, as its own turn.
+      turn.end()
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.status === 'complete'
+        && frame.params.payload?.text === '')
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.text?.includes('Echo: after the web turn'))
+      assert.equal(eventsOf(socket, 'message.start').length, 2)
+      await waitUntil(() => !harness.gateway.runner.isRunning('sess-mock'), 'the queued turn settles')
+
+      const stopped = otherClientTurn(harness.host, 'sess-mock', { turn: 8 })
+      stopped.start()
+      await socket.waitFor(frame => frame.params?.type === 'message.start' && frame.params.payload?.turn_id === 'sess-mock:8')
+      const stop = await socket.call('session.interrupt', { session_id: 'sess-mock' })
+      assert.deepEqual(stop.result, { status: 'interrupted', interrupted: true })
+      assert.deepEqual(cancelled, ['sess-mock'])
+      // DSH ends the stopped turn; that end is what ends it on the phone.
+      stopped.end({ kind: 'aborted', reason: { kind: 'user' } })
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.status === 'interrupted')
+      assert.equal(harness.host.lastPrompt().text, 'after the web turn')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a socket follows only the chats it opened most recently', async () => {
+  const harness = await boot()
+  try {
+    const ids = ['sess-a', 'sess-b', 'sess-c', 'sess-d', 'sess-e']
+    for (const id of ids) harness.host.seed(id, [])
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      for (const id of ids) {
+        const reply = await socket.call('session.resume', { session_id: id })
+        assert.equal(reply.error, undefined)
+      }
+      await waitUntil(() => harness.host.followers('sess-a') === 0, 'the oldest chat is released')
+      for (const id of ids.slice(1)) assert.equal(harness.host.followers(id), 1, id + ' stays followed')
+      // Reopening a chat makes it recent again.
+      await socket.call('session.resume', { session_id: 'sess-a' })
+      await waitUntil(() => harness.host.followers('sess-a') === 1 && harness.host.followers('sess-b') === 0, 'the LRU moves')
+    } finally {
+      socket.ws.close()
+    }
+    await waitUntil(() => ids.every(id => harness.host.followers(id) === 0), 'all followers stop with the socket')
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a foreign turn that ends while the DSH follow is down is ended when it reopens', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.resume', { session_id: 'sess-mock' })
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+      const turn = otherClientTurn(harness.host, 'sess-mock', { turn: 9 })
+      turn.start()
+      turn.text('half')
+      await socket.waitFor(frame => frame.params?.type === 'message.delta')
+      harness.host.dropFollowers('sess-mock')
+      // DSH ends the turn while nobody follows; the log records it.
+      const ended = { type: 'turn/end', seq: harness.host.nextSeq(), time: Date.now(), data: { turn: 9, reason: { kind: 'aborted', reason: { kind: 'user' } } } }
+      harness.host.seed('sess-mock', [ended])
+      harness.host.pushFrame('sess-mock', { type: 'event', event: ended })
+      const complete = await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      assert.deepEqual(complete.params.payload, { status: 'interrupted', text: 'half' })
+      await socket.waitFor(frame => frame.params?.type === 'session.info' && frame.params.payload?.running === false)
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the follow reopened')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('output outside a DSH turn never starts a turn on the phone', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.resume', { session_id: 'sess-mock' })
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+      harness.host.pushFrame('sess-mock', { type: 'event', event: { type: 'user/message', seq: harness.host.nextSeq(), time: Date.now(), data: { content: [{ type: 'text', text: 'injected' }] } } })
+      harness.host.pushFrame('sess-mock', { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'stray' } } })
+      harness.host.pushFrame('sess-mock', { type: 'event', event: { type: 'turn/end', seq: harness.host.nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } } })
+      await new Promise(resolve => setTimeout(resolve, 100))
+      for (const type of ['message.start', 'message.delta', 'message.complete', 'session.info']) {
+        assert.equal(eventsOf(socket, type).length, 0, type)
+      }
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('openTurnOf reads the turnBoundary projection, then the records, then the active attempt', () => {
+  assert.equal(openTurnOf({ projections: { values: { turnBoundary: { openTurnStartSeq: null, lastTurn: 3 } } } }), null)
+  assert.deepEqual(openTurnOf({
+    records: [{ type: 'event', event: { type: 'turn/start', seq: 40, time: 1_700_000_000_000, data: { turn: 4 } } }],
+    projections: { values: { turnBoundary: { openTurnStartSeq: 40, lastTurn: 4 } } },
+  }), { turn: 4, time: 1_700_000_000_000 })
+  assert.deepEqual(openTurnOf({ records: [{ type: 'event', event: { type: 'turn/start', seq: 5, time: 9, data: { turn: 2 } } }] }), { turn: 2, time: 9 })
+  assert.equal(openTurnOf({
+    records: [
+      { type: 'event', event: { type: 'turn/start', seq: 5, time: 9, data: { turn: 2 } } },
+      { type: 'event', event: { type: 'turn/end', seq: 6, time: 10, data: { turn: 2 } } },
+    ],
+  }), null)
+  assert.deepEqual(openTurnOf({ records: [], assistantStream: { revision: 1, activeAttempt: { turn: 6 } } }), { turn: 6, time: undefined })
+  assert.equal(openTurnOf({ records: [] }), null)
+})
+
+test('profiles.describe carries the default model Hermex Settings shows', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const described = await socket.call('profiles.describe', { name: 'default' })
+      assert.equal(described.error, undefined)
+      const catalog = await harness.host.models()
+      assert.deepEqual(described.result.model, { default: catalog.default.model, provider: catalog.default.provider })
+      assert.equal((await socket.call('profiles.describe', { name: 'work' })).error.code, 4001)
     } finally {
       socket.ws.close()
     }

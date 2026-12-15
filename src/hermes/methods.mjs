@@ -178,7 +178,7 @@ function projectOf(workspace) {
  * @param {object} [options.logger] logger.
  * @returns {{dispatch: Function, unavailable: Set<string>}} methods.
  */
-export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, bumpRevision = () => {}, transcript, logger = console }) {
+export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, foreign, bumpRevision = () => {}, transcript, logger = console }) {
   const unavailable = new Set()
 
   /**
@@ -388,9 +388,11 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
     const priority = { starting: 0, streaming: 1, waiting: 2 }
     /** key -> status. */
     const states = new Map()
-    for (const sessionId of new Set([...runner.active.keys(), ...runner.starting, ...asked])) {
+    // A turn another client started on a chat open here is Working too.
+    const foreignIds = new Set(foreign?.activeIds() ?? [])
+    for (const sessionId of new Set([...runner.active.keys(), ...runner.starting, ...asked, ...foreignIds])) {
       const status = asked.has(sessionId) ? 'waiting'
-        : runner.active.has(sessionId) ? 'streaming'
+        : runner.active.has(sessionId) || foreignIds.has(sessionId) ? 'streaming'
           : 'starting'
       for (const key of activeKeysOf(sessionId)) {
         const previous = states.get(key)
@@ -441,8 +443,20 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         return { ok: true, server_requests: true }
       case 'profiles.list':
         return profilesListBody()
-      case 'profiles.describe':
-        return profileRow()
+      case 'profiles.describe': {
+        // Hermex's Default Model page (#1685, `HermesDefaultModelView.swift`)
+        // reads the Profile's model as `model.default` + `model.provider`
+        // (`BotProfileEditor.swift:25`). DSH's Profile model is the deployment
+        // default the catalog reports; profiles.configure below writes it.
+        const requested = typeof p.name === 'string' && p.name.length > 0 ? p.name : PROFILE_NAME
+        if (requested !== PROFILE_NAME) {
+          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + requested + '"')
+        }
+        const selection = typeof host?.models === 'function' ? (await host.models().catch(() => ({})))?.default : undefined
+        const pinned = typeof selection?.model === 'string' && selection.model.length > 0
+          && typeof selection?.provider === 'string' && selection.provider.length > 0
+        return { ...profileRow(), ...(pinned ? { model: { default: selection.model, provider: selection.provider } } : {}) }
+      }
       case 'insights.get':
         // DSH exposes no message count; the Usage screen marks its Messages total
         // approximate, and 0 is the honest value rather than a fabricated count.
@@ -586,8 +600,14 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         }
         throw rpcError(-32000, "DeepSeek Harness cannot change a session's folder after its first message; start a new chat in that folder")
       }
-      case 'session.interrupt':
-        return runner.interrupt(String(p.session_id ?? ''))
+      case 'session.interrupt': {
+        const sessionId = String(p.session_id ?? '')
+        const own = await runner.interrupt(sessionId)
+        if (own.interrupted === true) return own
+        // Stop works on a turn another client started too, as on a Hermes host:
+        // DSH cancels it and its turn/end ends it on the phone.
+        return (await foreign?.interrupt(sessionId)) ?? own
+      }
       case 'session.steer':
         return runner.steer(String(p.session_id ?? ''), String(p.text ?? ''))
       case 'session.close':

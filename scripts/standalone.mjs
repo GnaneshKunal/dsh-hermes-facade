@@ -51,6 +51,59 @@ function createQueue() {
 }
 
 /**
+ * One session's live feed, fanned out to every follower like DSH's
+ * `session/follow`: each `follow()` call gets its own subscription, which opens
+ * with a `snapshot` frame and then receives every frame pushed after it. The
+ * chat stream and the gateway's foreign-turn follower can therefore follow the
+ * same session without taking each other's frames. A subscription's `push`
+ * feeds the whole session, so tests keep pushing through `host.follow(id)`.
+ * @param {(item: object) => void} [onPush] called for every pushed frame.
+ * @returns {object} channel.
+ */
+function createChannel(onPush = () => {}) {
+  const subscribers = new Set()
+  const channel = {
+    push(item) {
+      onPush(item)
+      for (const subscriber of subscribers) subscriber.push(item)
+    },
+    /**
+     * Open one subscription.
+     * @param {AbortSignal} [signal] ends the subscription.
+     * @param {object} [opening] first frame.
+     * @returns {object} subscription: async iterable with push/close.
+     */
+    subscribe(signal, opening) {
+      const queue = createQueue()
+      if (opening !== undefined) queue.push(opening)
+      subscribers.add(queue)
+      const end = () => { subscribers.delete(queue); queue.close() }
+      if (signal?.aborted === true) end()
+      else signal?.addEventListener?.('abort', end, { once: true })
+      return {
+        push: item => channel.push(item),
+        close: end,
+        get subscribers() { return subscribers.size },
+        [Symbol.asyncIterator]() {
+          const iterator = queue[Symbol.asyncIterator]()
+          return {
+            next: () => iterator.next(),
+            return() { end(); return Promise.resolve({ value: undefined, done: true }) },
+          }
+        },
+      }
+    },
+    /** End every subscription, as a dropped DSH stream does. */
+    closeAll() {
+      for (const subscriber of subscribers) subscriber.close()
+      subscribers.clear()
+    },
+    get subscribers() { return subscribers.size },
+  }
+  return channel
+}
+
+/**
  * Build an in-memory host that behaves like the DSH adapter.
  * @returns {object} mock host.
  */
@@ -136,8 +189,20 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
         cwd,
         projections: { values: { title: 'Mock session' } },
         events: [],
+        turns: 0,
+        // The agent's turnBoundary projection (dsh-agent `projection.ts`),
+        // folded from the turn/start and turn/end frames pushed live.
+        turnBoundary: { openTurnStartSeq: null, lastTurn: 0 },
       })
-      queues.set(sessionId, createQueue())
+      const record = sessions.get(sessionId)
+      queues.set(sessionId, createChannel(item => {
+        const event = item?.type === 'event' ? item.event : undefined
+        if (event?.type === 'turn/start') {
+          record.turnBoundary = { openTurnStartSeq: event.seq, lastTurn: Number(event.data?.turn ?? record.turnBoundary.lastTurn) }
+        } else if (event?.type === 'turn/end') {
+          record.turnBoundary = { ...record.turnBoundary, openTurnStartSeq: null }
+        }
+      }))
     }
     return sessions.get(sessionId)
   }
@@ -320,7 +385,10 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
       for (const image of images) {
         content.push({ type: 'image', attachment: { attachmentId: 'att-' + seq, mediaType: image.mediaType, name: image.name } })
       }
-      record.events.push({ type: 'user/message', seq: seq++, time: Date.now(), data: { content } })
+      const turn = (record.turns += 1)
+      const turnStart = { type: 'turn/start', seq: seq++, time: Date.now(), data: { turn } }
+      const userMessage = { type: 'user/message', seq: seq++, time: Date.now(), data: { content } }
+      record.events.push(userMessage)
       const queue = queues.get(sessionId)
       const reply = 'Echo: ' + text
       // A failure still streams its partial answer, then closes with the reason a
@@ -331,11 +399,14 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
           ? { kind: 'aborted', reason: { kind: 'user' } }
           : { kind: 'completed' }
       setTimeout(() => {
+        // DSH opens the turn, then appends the prompt it claimed for it.
+        queue.push({ type: 'event', event: turnStart })
+        queue.push({ type: 'event', event: userMessage })
         for (const word of reply.split(' ')) {
           queue.push({ type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: word + ' ' } } })
         }
         queue.push({ type: 'event', event: { type: 'assistant/message', seq: seq++, time: Date.now(), data: { message: { content: [{ type: 'text', text: reply }] } } } })
-        queue.push({ type: 'event', event: { type: 'turn/end', seq: seq++, time: Date.now(), data: { turn: 1, reason } } })
+        queue.push({ type: 'event', event: { type: 'turn/end', seq: seq++, time: Date.now(), data: { turn, reason } } })
         record.running = false
       }, turnDelay)
       return { accepted: true }
@@ -350,7 +421,52 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
     setTurnOutcome(outcome) {
       turnOutcome = outcome === 'failed' || outcome === 'cancelled' ? outcome : 'completed'
     },
-    follow(sessionId) { return queues.get(sessionId) ?? createQueue() },
+    /**
+     * Follow a session like DSH's `session/follow`: a `snapshot` (the newest
+     * records and the turnBoundary projection), then every frame pushed after.
+     * @param {string} sessionId session id.
+     * @param {object} [options] options.
+     * @param {AbortSignal} [options.signal] ends the follow.
+     * @returns {object} subscription.
+     */
+    follow(sessionId, { signal } = {}) {
+      const channel = queues.get(sessionId)
+      if (channel === undefined) return createQueue()
+      const record = sessions.get(sessionId)
+      this.followCount = (this.followCount ?? 0) + 1
+      return channel.subscribe(signal, {
+        type: 'snapshot',
+        cursor: seq,
+        records: record.events.slice(-8).map(event => ({ type: 'event', event })),
+        hasMore: record.events.length > 8,
+        projections: { asOfSeq: seq, values: { turnBoundary: { ...record.turnBoundary } } },
+      })
+    },
+    /**
+     * How many follows are open on a session right now.
+     * @param {string} sessionId session id.
+     * @returns {number} subscriptions.
+     */
+    followers(sessionId) { return queues.get(sessionId)?.subscribers ?? 0 },
+    /**
+     * End every follow on a session, as a dropped DSH stream would.
+     * @param {string} sessionId session id.
+     * @returns {void}
+     */
+    dropFollowers(sessionId) { queues.get(sessionId)?.closeAll() },
+    /**
+     * Push a live frame to a session's followers, as DSH does when another
+     * client (its web UI, the CLI, another phone) drives the session.
+     * @param {string} sessionId session id.
+     * @param {object} item follow frame.
+     * @returns {void}
+     */
+    pushFrame(sessionId, item) { ensure(sessionId); queues.get(sessionId).push(item) },
+    /**
+     * The next event seq, for tests that build their own events.
+     * @returns {number} seq.
+     */
+    nextSeq() { return seq++ },
     async models() {
       // Mirrors the real ModelCatalog shape (groups/default), not a flat list.
       return {

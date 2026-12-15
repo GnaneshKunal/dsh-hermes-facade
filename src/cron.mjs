@@ -235,13 +235,142 @@ function epoch(value) {
 }
 
 /**
- * One schedule entry as the host's CronJob row.
+ * The run of one schedule that is live right now, as far as DSH can tell.
+ *
+ * DSH's schedule Remote has no run handle and no cancel: a run is a delivery
+ * into a session, and the session's turn is the run. How much the facade can
+ * say depends on the target:
+ *
+ * - `new` (a fresh session per delivery; every Task the phone creates): the
+ *   latest delivery's session is the run, so the run is live while that
+ *   session's Agent is `running` (`session/list`). DSH never sets
+ *   `executionActive` for this target, so the session list is the only signal.
+ *   An earlier delivery still running beside a newer one is not reported; DSH's
+ *   new-session interval makes that rare, and the newest run is the one the
+ *   phone follows.
+ * - `session` / `new_once` (a reused session): `executionActive` says the latest
+ *   delivery is queued or running there, but that session is a chat other turns
+ *   share, so the live run is marked `shared` and is never cancelled (see
+ *   {@link cancelPlanOf}).
+ *
  * @param {object} entry schedule catalog entry.
+ * @param {Set<string>} runningSessions ids of sessions whose Agent is running.
+ * @returns {{sessionId: string|undefined, startedAt: string|undefined, shared: boolean}|null} live run.
+ */
+export function liveRunOf(entry, runningSessions) {
+  const last = entry?.lastDelivery
+  const sessionId = typeof last?.targetSessionId === 'string' && last.targetSessionId.length > 0
+    ? last.targetSessionId
+    : undefined
+  if (entry?.target?.kind === 'new') {
+    if (sessionId === undefined || !runningSessions.has(sessionId)) return null
+    return { sessionId, startedAt: last?.deliveredAt, shared: false }
+  }
+  if (entry?.executionActive === true) return { sessionId, startedAt: undefined, shared: true }
+  return null
+}
+
+/**
+ * What `POST /api/cron/jobs/{id}/cancel` should do for one schedule.
+ *
+ * Hermex 2.5's Stop (#1872; `HermesREST.swift:338`, `HermesCronClient.swift:76`)
+ * decodes `{cancelled, detail}` (`Models/Cron.swift:286`): `cancelled: true`
+ * means the live run is being stopped and the schedule kept, `cancelled: false`
+ * shows `detail` and reloads. The facade stops a run only when it can name the
+ * run's own session (a `new` target), through DSH's `session/cancel`, which
+ * cancels that Agent's live turn and leaves the schedule alone. A reused
+ * session is refused: `session/cancel` would stop whatever turn that chat is
+ * running (it may be the user's own) and keeps the inbox, so the delivery could
+ * still run afterwards; claiming that as a stopped run would be false.
+ *
+ * @param {object} entry schedule catalog entry.
+ * @param {Set<string>} runningSessions ids of sessions whose Agent is running.
+ * @returns {{sessionId: string}|{refusal: string}} a session to cancel, or why not.
+ */
+export function cancelPlanOf(entry, runningSessions) {
+  const live = liveRunOf(entry, runningSessions)
+  if (live === null) return { refusal: 'This Task has no run in progress.' }
+  if (live.shared || live.sessionId === undefined) {
+    return {
+      refusal: 'This Task runs in a shared DSH session, so stopping it would stop that chat\'s own turn. Stop it from that chat instead.',
+    }
+  }
+  return { sessionId: live.sessionId }
+}
+
+/**
+ * The stop reason Hermex shows as "Last run stopped: <reason>", from DSH's
+ * durable cancel cause (`turn/end.reason` `{kind: 'aborted', reason}`).
+ * @param {object|undefined} cause AgentCancelCause.
+ * @returns {string} reason.
+ */
+export function stopReasonOf(cause) {
+  switch (cause?.kind) {
+    case 'user': return 'cancelled by the user'
+    case 'parent': return 'cancelled by its parent agent'
+    case 'hook': return 'cancelled by a hook' + (typeof cause.reason === 'string' && cause.reason.length > 0 ? ': ' + cause.reason : '')
+    case 'disposed': return 'the agent was shut down'
+    default: return 'cancelled'
+  }
+}
+
+/**
+ * Validate the editor's `catch_up` (Missed runs) value.
+ *
+ * Hermex sends `catch_up` only when the user picks a value
+ * (`HermesCronClient.swift:35` on create, `:55` on update, `null` for "Server
+ * default"): `true` runs one catch-up after downtime, `false` skips missed runs.
+ * DSH has no per-Task policy, but its fixed behaviour is the `true` one: after
+ * downtime the scheduler delivers the latest due occurrence once and never
+ * replays the backlog (`dsh-schedule` `resolveEveryOccurrence` /
+ * `latestDueOccurrence`, "latest-only, without enumerating a backlog"). So
+ * `true` and `null` are accepted as what DSH already does, and `false` is
+ * refused by key rather than silently ignored.
+ *
+ * @param {object} fields create body or update `updates`.
+ * @returns {void}
+ * @throws {CronRefusal} for `catch_up: false` or a non-boolean value.
+ */
+export function checkCatchUp(fields) {
+  if (!Object.hasOwn(fields ?? {}, 'catch_up')) return
+  const value = fields.catch_up
+  if (value === null || value === true) return
+  if (value === false) {
+    throw new CronRefusal(400, 'catch_up: DSH cannot skip missed runs; after downtime it always runs the latest missed occurrence once.')
+  }
+  throw new CronRefusal(400, 'catch_up must be true, false or null')
+}
+
+/**
+ * One schedule entry as the host's CronJob row.
+ *
+ * With `context.runningSessions` (the list read), the row carries
+ * `live_execution`: `null` when idle, the live run when one is in flight.
+ * Hermex 2.5 offers Stop and the editor's Missed runs only when the list's jobs
+ * carry that key at all (`CronJobList.tracksLiveRuns`,
+ * `HermesCronClient.swift:242`) and counts a non-null one as running. A stop
+ * the facade made, once its session has ended, adds `last_status` and
+ * `latest_execution` `{status: 'cancelled', error}`: Hermex reads `last_status
+ * == "cancelled"` as "Stopped" (else "Finished before it could stop") and
+ * `latest_execution.error` as the stop reason (`TaskAgenda.swift` `lastRunStop`).
+ *
+ * @param {object} entry schedule catalog entry.
+ * @param {object} [context] list-time facts.
+ * @param {Set<string>} [context.runningSessions] running session ids.
+ * @param {{status: string, reason?: string}} [context.stop] verdict of the facade's own stop of the latest run.
  * @returns {object} job row.
  */
-export function jobOf(entry) {
+export function jobOf(entry, context = {}) {
   const id = String(entry?.id ?? '')
   const last = entry?.lastDelivery
+  const live = context.runningSessions === undefined ? undefined : liveRunOf(entry, context.runningSessions)
+  const stopped = context.stop?.status === 'cancelled' && (live === undefined || live === null)
+  // The app reads fire_claim.at as when the run started. A fresh-session run
+  // started at its delivery; a reused session's queued delivery has no claim
+  // time, so the read time is the honest approximation there.
+  const claimAt = live?.shared === false && typeof live.startedAt === 'string'
+    ? live.startedAt
+    : (entry?.executionActive === true ? new Date().toISOString() : undefined)
   return {
     id,
     job_id: id,
@@ -255,9 +384,17 @@ export function jobOf(entry) {
     // final (often past) occurrence otherwise, so a non-active row names none.
     ...(entry?.status === 'active' ? { next_run_at: entry?.scheduledAt } : {}),
     ...(last === undefined || last === null ? {} : { last_run_at: last.deliveredAt }),
-    // The app reads fire_claim.at as when the run started; a delivery receipt
-    // has no claim time, so the read time is the honest approximation.
-    ...(entry?.executionActive === true ? { fire_claim: { at: new Date().toISOString() } } : {}),
+    ...(claimAt === undefined ? {} : { fire_claim: { at: claimAt } }),
+    ...(live === undefined ? {} : {
+      live_execution: live === null ? null : {
+        ...(live.sessionId === undefined ? {} : { session_id: live.sessionId }),
+        ...(live.startedAt === undefined ? {} : { started_at: live.startedAt }),
+      },
+    }),
+    ...(stopped ? {
+      last_status: 'cancelled',
+      latest_execution: { status: 'cancelled', ...(context.stop.reason === undefined ? {} : { error: context.stop.reason }) },
+    } : {}),
     deliver: 'local',
     skills: [],
     profile: 'default',
@@ -268,13 +405,19 @@ export function jobOf(entry) {
  * One delivery as a run row. The run's session is the app's open handle, so
  * `id` is the target session.
  * @param {object} record schedule delivery record.
+ * @param {Map<string, {status: string, reason?: string}>} stops verified stop verdicts by run session id.
  * @returns {object} run row.
  */
-function runOf(record) {
+function runOf(record, stops) {
   const at = epoch(record?.deliveredAt) ?? epoch(record?.scheduledAt) ?? 0
+  const id = String(record?.targetSessionId ?? '')
+  const stop = stops.get(id)
   return {
-    id: String(record?.targetSessionId ?? ''),
+    id,
     source: 'session',
+    // Hermex reads a host label "<STATUS> · <reason>" as the run's own outcome
+    // (`CronRunHistory.swift:183`); only a stop the facade verified carries one.
+    ...(stop?.status === 'cancelled' ? { title: 'CANCELLED · ' + (stop.reason ?? 'cancelled') } : {}),
     started_at: at,
     ended_at: at,
     is_active: false,
@@ -287,12 +430,13 @@ function runOf(record) {
  * This is the newest page only: the app asks for one page and offers no next
  * page, so `total` is this page's record count and `offset` is always 0.
  * @param {object} result schedule/history result.
+ * @param {Map<string, {status: string, reason?: string}>} [stops] verified stop verdicts by run session id.
  * @returns {object} `{runs, total, offset}`.
  */
-export function runsOf(result) {
+export function runsOf(result, stops = new Map()) {
   const records = Array.isArray(result?.records) ? [...result.records] : []
   records.sort((left, right) => (epoch(right?.deliveredAt) ?? 0) - (epoch(left?.deliveredAt) ?? 0))
-  const runs = records.filter(record => String(record?.targetSessionId ?? '').length > 0).map(runOf)
+  const runs = records.filter(record => String(record?.targetSessionId ?? '').length > 0).map(record => runOf(record, stops))
   return { runs, total: runs.length, offset: 0 }
 }
 

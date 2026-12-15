@@ -13,10 +13,10 @@ import { createServer } from 'node:http'
 import { networkInterfaces } from 'node:os'
 import { join as join_dir } from 'node:path'
 import { COOKIE_NAME, createAuth, safeEqual } from './auth.mjs'
-import { CronRefusal, deliveryTargetsOf, jobOf, parseTiming, runsOf } from './cron.mjs'
+import { CronRefusal, cancelPlanOf, checkCatchUp, deliveryTargetsOf, jobOf, parseTiming, runsOf, stopReasonOf } from './cron.mjs'
 import { exportFilename, exportFormat, renderExport } from './exporter.mjs'
 import { clip, createRequestLog } from './log.mjs'
-import { detailOf, epochSeconds, normaliseEvent, pageMessages, summaryOf, timelineOf } from './map.mjs'
+import { detailOf, epochSeconds, normaliseEvent, pageMessages, summaryOf, timelineOf, turnOutcomeOf } from './map.mjs'
 import { openSse } from './sse.mjs'
 import { createStreamRegistry } from './streams.mjs'
 
@@ -279,6 +279,59 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
   const interactionChannels = new Set()
 
   host.setClientPredicate(sessionId => registry.forSession(sessionId) !== undefined)
+
+  /**
+   * Task runs this facade stopped, by schedule id: the run's session and, once
+   * that session has ended, the verdict read from its last `turn/end`.
+   *
+   * DSH keeps no per-run outcome on a schedule (a delivery receipt is all), so
+   * "Stopped" vs "Finished before it could stop" can only be told for a stop
+   * the facade itself made. The verdict comes from the session's durable
+   * `turn/end.reason` (`aborted` → cancelled), never from the request alone.
+   * In memory only: a restart forgets it, and the row then claims no outcome.
+   * @type {Map<string, {sessionId: string, verdict?: {status: string, reason?: string}}>}
+   */
+  const taskStops = new Map()
+
+  /**
+   * Ids of the sessions whose Agent is running right now.
+   * @returns {Promise<Set<string>>} running session ids.
+   */
+  async function runningSessionIds() {
+    const rows = await host.listSessions()
+    return new Set(rows.filter(row => row?.running === true).map(row => String(row?.sessionId ?? '')))
+  }
+
+  /**
+   * Settle the remembered stops against the current schedule list: drop a stop
+   * whose Task is gone or has delivered a newer run, and read the verdict of a
+   * stopped run whose session has ended.
+   * @param {object[]} entries schedule catalog entries.
+   * @param {Set<string>} running running session ids.
+   * @returns {Promise<void>}
+   */
+  async function settleTaskStops(entries, running) {
+    const byId = new Map(entries.map(entry => [String(entry?.id ?? ''), entry]))
+    for (const [id, stop] of taskStops) {
+      const entry = byId.get(id)
+      if (entry === undefined || entry.lastDelivery?.targetSessionId !== stop.sessionId) {
+        taskStops.delete(id)
+        continue
+      }
+      if (stop.verdict !== undefined || running.has(stop.sessionId)) continue
+      try {
+        const snapshot = await host.readSession(stop.sessionId, { maxMessages: 50 })
+        const ends = (snapshot?.events ?? []).filter(event => event?.type === 'turn/end')
+        const reason = ends.at(-1)?.data?.reason
+        if (reason === undefined) continue
+        stop.verdict = turnOutcomeOf(reason).status === 'cancelled'
+          ? { status: 'cancelled', reason: stopReasonOf(reason.reason) }
+          : { status: 'finished' }
+      } catch (error) {
+        logger.warn?.('hermes-facade: reading a stopped Task run failed: ' + String(error?.message ?? error))
+      }
+    }
+  }
 
   /**
    * Mirror one interaction notice into the live chat stream, journal included.
@@ -1038,7 +1091,12 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
         }
         try {
           if (method === 'GET' && path === '/api/cron/jobs') {
-            sendJson(res, 200, (await host.listSchedules()).map(jobOf))
+            const [entries, running] = await Promise.all([host.listSchedules(), runningSessionIds()])
+            await settleTaskStops(entries, running)
+            sendJson(res, 200, entries.map(entry => jobOf(entry, {
+              runningSessions: running,
+              stop: taskStops.get(String(entry?.id ?? ''))?.verdict,
+            })))
             return
           }
           if (method === 'GET' && path === '/api/cron/delivery-targets') {
@@ -1051,12 +1109,13 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
             if (prompt.length === 0) throw new CronRefusal(400, 'prompt is required')
             const timing = parseTiming(body.schedule)
             rejectUnsupported(body)
+            checkCatchUp(body)
             const title = String(body.name ?? '').trim() || prompt.slice(0, 60)
             const entry = await host.createSchedule({ title, prompt, timing, target: { kind: 'new' } })
             sendJson(res, 200, jobOf(entry))
             return
           }
-          const match = /^\/api\/cron\/jobs\/([^/]+)(?:\/(runs|pause|resume|trigger))?$/.exec(path)
+          const match = /^\/api\/cron\/jobs\/([^/]+)(?:\/(runs|pause|resume|trigger|cancel))?$/.exec(path)
           if (match === null) { sendJson(res, 404, { detail: 'Not Found' }); return }
           const id = decodeURIComponent(match[1])
           const action = match[2] ?? ''
@@ -1065,7 +1124,9 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
             const limit = Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, 100) : 100
             const page = await host.scheduleHistory(id, limit)
             if (page?.code === 'schedule_not_found') throw new CronRefusal(404, 'Task not found')
-            sendJson(res, 200, runsOf(page))
+            const stop = taskStops.get(id)
+            const verdicts = stop?.verdict === undefined ? new Map() : new Map([[stop.sessionId, stop.verdict]])
+            sendJson(res, 200, runsOf(page, verdicts))
             return
           }
           if (method === 'DELETE' && action === '') {
@@ -1078,11 +1139,20 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
             const body = await readJson(req)
             const updates = body.updates !== null && typeof body.updates === 'object' ? body.updates : {}
             rejectUnsupported(updates)
+            checkCatchUp(updates)
             const patch = {}
             if (typeof updates.prompt === 'string') patch.prompt = updates.prompt
             if (typeof updates.name === 'string' && updates.name.trim().length > 0) patch.title = updates.name.trim()
             if (typeof updates.schedule === 'string' && updates.schedule.trim().length > 0) patch.timing = parseTiming(updates.schedule)
-            if (Object.keys(patch).length === 0) throw new CronRefusal(400, 'no supported update fields')
+            if (Object.keys(patch).length === 0) {
+              // An edit of Missed runs alone (`catch_up` true or null, which is
+              // what DSH already does) changes nothing: answer the job as it is.
+              if (!Object.hasOwn(updates, 'catch_up')) throw new CronRefusal(400, 'no supported update fields')
+              const entry = (await host.listSchedules()).find(candidate => candidate?.id === id)
+              if (entry === undefined) throw new CronRefusal(404, 'Task not found')
+              sendJson(res, 200, jobOf(entry))
+              return
+            }
             sendEditResult(await host.editSchedule({ id, action: 'update', patch }))
             return
           }
@@ -1096,6 +1166,30 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
             if (result?.code === 'schedule_not_found') throw new CronRefusal(404, 'Task not found')
             if (result?.code === 'schedule_execution_pending') throw new CronRefusal(409, 'This Task is already running.')
             sendJson(res, 200, jobOf(result))
+            return
+          }
+          if (method === 'POST' && action === 'cancel') {
+            // Stop (Hermex #1872): end only the live run, keep the schedule.
+            // Reply `{cancelled, detail?}` (`Models/Cron.swift:286`); a run the
+            // facade cannot name or stop is `cancelled: false` with the reason.
+            const [entries, running] = await Promise.all([host.listSchedules(), runningSessionIds()])
+            const entry = entries.find(candidate => candidate?.id === id)
+            if (entry === undefined) throw new CronRefusal(404, 'Task not found')
+            const plan = cancelPlanOf(entry, running)
+            if (plan.refusal !== undefined) {
+              sendJson(res, 200, { cancelled: false, detail: plan.refusal })
+              return
+            }
+            try {
+              await host.cancel(plan.sessionId)
+            } catch (error) {
+              if (error?.code !== 'session/not-found') throw error
+              // The run's Agent detached between the read and the cancel: it ended.
+              sendJson(res, 200, { cancelled: false, detail: 'This Task has no run in progress.' })
+              return
+            }
+            taskStops.set(id, { sessionId: plan.sessionId })
+            sendJson(res, 200, { cancelled: true })
             return
           }
           sendJson(res, 405, { detail: 'Method Not Allowed' })
