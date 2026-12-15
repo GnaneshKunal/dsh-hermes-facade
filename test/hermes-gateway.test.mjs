@@ -911,6 +911,100 @@ test('projects.tree lists the DSH workspaces with their sessions', async () => {
   }
 })
 
+// Redde opens a project with projects.project_sessions and reads its lanes
+// from repos[].groups[].sessions; Hermex never calls it.
+test('projects.project_sessions returns the project with its sessions in one lane', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const tree = await socket.call('projects.tree', {})
+      const first = tree.result.projects[0]
+      const reply = await socket.call('projects.project_sessions', { project_id: first.id })
+      const project = reply.result.project
+      assert.equal(project.id, first.id)
+      assert.equal(project.label, first.label)
+      assert.equal(project.isAuto, false)
+      const lane = project.repos[0].groups[0]
+      assert.equal(lane.id, 'main')
+      assert.deepEqual(lane.sessions.map(row => row.id), first.sessionIds)
+      assert.ok(lane.sessions.every(row => row.profile === 'default' && typeof row.id === 'string'))
+      const missing = await socket.call('projects.project_sessions', { project_id: 'no-such-project' })
+      assert.equal(missing.error.code, -32602)
+      const bare = await socket.call('projects.project_sessions', {})
+      assert.equal(bare.error.code, -32602)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+// Redde-only methods: Make Default, slash commands, the slash completion and
+// a clarify answered by method call.
+test('profiles.configure, slash.exec, complete.slash and clarify.respond answer as Redde expects', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const made = await socket.call('profiles.configure', { name: 'default', model: 'deepseek-v4-pro', provider: 'deepseek-official' })
+      assert.equal(made.result.applied.model, true)
+      assert.deepEqual(harness.host.defaultModelWrites, [{ provider: 'deepseek-official', model: 'deepseek-v4-pro' }])
+      const unknown = await socket.call('profiles.configure', { name: 'default', model: 'no-such-model', provider: 'deepseek-official' })
+      assert.equal(unknown.error.code, -32000)
+      const other = await socket.call('profiles.configure', { name: 'work', model: 'deepseek-v4-pro' })
+      assert.equal(other.error.code, 4001)
+      const soul = await socket.call('profiles.configure', { name: 'default', soul: 'be terse', enabled_toolsets: ['web'] })
+      assert.deepEqual(soul.result.applied, { soul: false, toolsets: false })
+      assert.equal(harness.host.defaultModelWrites.length, 1)
+
+      const slash = await socket.call('slash.exec', { session_id: 'sess-mock', command: 'goal status' })
+      assert.equal(slash.error.code, 4018)
+
+      const completion = await socket.call('complete.slash', { text: '/go' })
+      assert.equal(completion.result.replace_from, 1)
+      assert.ok(completion.result.items.some(item => item.text === 'goal' && item.display.startsWith('/goal') && item.kind === 'command'))
+      assert.deepEqual((await socket.call('complete.slash', { text: '/goal some objective' })).result.items, [])
+      assert.deepEqual((await socket.call('complete.slash', { text: 'hello' })).result.items, [])
+
+      const stale = await socket.call('clarify.respond', { session_id: 'sess-mock', request_id: 'no-such-request', answer: 'yes' })
+      assert.equal(stale.result.status, 'expired')
+      const bare = await socket.call('clarify.respond', { session_id: 'sess-mock' })
+      assert.equal(bare.error.code, -32602)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('blueprints and toolsets answer empty, and their writes are refused', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const blueprints = await api(harness.base, '/api/cron/blueprints', { cookie })
+    assert.equal(blueprints.status, 200)
+    assert.deepEqual(blueprints.json, { blueprints: [] })
+    const instantiate = await api(harness.base, '/api/cron/blueprints/instantiate', { method: 'POST', cookie, body: { blueprint: 'x', values: {} } })
+    assert.equal(instantiate.status, 400)
+    const toolsets = await api(harness.base, '/api/tools/toolsets', { cookie })
+    assert.equal(toolsets.status, 200)
+    assert.deepEqual(toolsets.json, [])
+    const toggle = await api(harness.base, '/api/tools/toolsets/web', { method: 'PUT', cookie, body: { enabled: false } })
+    assert.equal(toggle.status, 400)
+    assert.equal((await api(harness.base, '/api/tools/toolsets')).status, 401)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('config.set applies a model and an effort and echoes the host fields', async () => {
   const harness = await boot()
   try {

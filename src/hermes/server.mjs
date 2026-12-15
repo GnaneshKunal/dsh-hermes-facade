@@ -1554,6 +1554,21 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       sendJson(res, reply.status, reply.json ?? { detail: 'Analytics unavailable' })
       return
     }
+    // Redde's Tasks screen reads Hermes's job blueprints, and Settings → Agent →
+    // Tools the Dashboard's toolsets. DSH has neither: empty lists, so the
+    // screens open, and a write is a plain refusal instead of a 404.
+    if (path === '/api/cron/blueprints') {
+      if (method === 'GET') { sendJson(res, 200, { blueprints: [] }); return }
+    }
+    if (path === '/api/cron/blueprints/instantiate') {
+      sendJson(res, 400, { detail: 'DeepSeek Harness has no task blueprints' })
+      return
+    }
+    if (path === '/api/tools/toolsets' && method === 'GET') { sendJson(res, 200, []); return }
+    if (path.startsWith('/api/tools/toolsets/')) {
+      sendJson(res, 400, { detail: 'DeepSeek Harness has no toolsets to switch' })
+      return
+    }
     if (path === '/api/cron' || path.startsWith('/api/cron/')) {
       // Tasks/cron is one mapping, done by the facade (which also serves the
       // Legacy listener's future callers), so the gateway only forwards it.

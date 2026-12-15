@@ -98,6 +98,9 @@ function contentTypeFor(file) {
   return map[ext] ?? 'application/octet-stream'
 }
 
+/** Profile entry id of the deployment default model (`@deepseek-ai/dsh-agent-default-model`). */
+const DEFAULT_MODEL_NS = 'agent-default-model'
+
 /**
  * Effort ids one catalog model advertises.
  * @param {object|undefined} entry catalog model or group model entry.
@@ -1188,6 +1191,46 @@ export function createDshHost({ ctx, logger = console }) {
         model: acceptedModel,
         ...(acceptedEffort === undefined ? {} : { reasoningEffort: acceptedEffort }),
       }
+    },
+
+    /**
+     * Change the deployment default model: the `agent-default-model` profile
+     * entry new agents start on. Written through the settings service, which
+     * validates the whole Config, refuses a stale revision and persists the
+     * profile patch. The effort is carried over when the new model offers it,
+     * else the model's declared default, else its first level.
+     * @param {object} input input.
+     * @param {string} input.model model id.
+     * @param {string} [input.provider] provider route.
+     * @returns {Promise<{ok: true, provider: string, model: string, reasoningEffort?: string}|{ok: false, reason: string}>} outcome.
+     */
+    async setDefaultModel({ model, provider }) {
+      const request = parseModelRequest(model, provider)
+      if (request.model.length === 0) return { ok: false, reason: 'No model was named.' }
+      const match = catalogModel(await modelCatalog(), request.provider, request.model)
+      if (match === undefined) return { ok: false, reason: 'DeepSeek Harness has no model ' + request.model + '.' }
+      const described = await invoke('settings', 'describe', {})
+      if (described?.writable === false) return { ok: false, reason: 'This DeepSeek Harness profile is read-only.' }
+      const view = (Array.isArray(described?.namespaces) ? described.namespaces : []).find(entry => entry?.ns === DEFAULT_MODEL_NS)
+      if (view === undefined) return { ok: false, reason: 'This DeepSeek Harness has no default-model setting.' }
+      const current = view.value !== null && typeof view.value === 'object' ? view.value : {}
+      const offered = effortIdsOf(match.entry)
+      let reasoningEffort
+      if (offered.length > 0) {
+        const declared = typeof match.entry?.reasoning?.defaultEffort === 'string' && offered.includes(match.entry.reasoning.defaultEffort)
+          ? match.entry.reasoning.defaultEffort
+          : undefined
+        const carried = typeof current.reasoningEffort === 'string' ? coerceEffort(current.reasoningEffort, offered) : undefined
+        reasoningEffort = carried ?? declared ?? offered[0]
+      }
+      await invoke('settings', 'update', {
+        ns: DEFAULT_MODEL_NS,
+        patch: { provider: match.provider, model: match.model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) },
+        expectedRevision: Number.isSafeInteger(view.revision) ? view.revision : undefined,
+      })
+      // The catalog carries the deployment default; the next read must see it.
+      catalogCache = undefined
+      return { ok: true, provider: match.provider, model: match.model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
     },
 
     /**

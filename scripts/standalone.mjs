@@ -456,6 +456,16 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
       const projection = record?.projections?.values?.modelSelection
       return projection?.lastUsed ?? undefined
     },
+    /** Default-model writes, for the profiles.configure test. */
+    defaultModelWrites: [],
+    async setDefaultModel({ model, provider }) {
+      const catalog = await this.models()
+      const group = catalog.groups.find(entry => entry.id === (provider ?? catalog.default.provider))
+      const entry = group?.models.find(candidate => candidate.id === model)
+      if (entry === undefined) return { ok: false, reason: 'DeepSeek Harness has no model ' + model + '.' }
+      this.defaultModelWrites.push({ provider: group.id, model: entry.id })
+      return { ok: true, provider: group.id, model: entry.id }
+    },
     async selectModel({ sessionId, model, provider, reasoningEffort }) {
       const catalog = await this.models()
       const group = catalog.groups.find(entry => entry.id === (provider ?? catalog.default.provider))

@@ -95,6 +95,14 @@ function build(existingWorkspaces = {}, options = {}) {
         if (request.method === 'run') return { id: request.args?.request?.id, status: 'active' }
         if (request.method === 'history') return { id: request.args?.request?.id, records: [] }
       }
+      if (request.namespace === 'settings' && request.method === 'describe') {
+        return options.settingsDescribe ?? {
+          writable: true,
+          hasDocument: true,
+          namespaces: [{ ns: 'agent-default-model', value: { provider: 'p', model: 'm', reasoningEffort: 'off' }, revision: 7 }],
+        }
+      }
+      if (request.namespace === 'settings' && request.method === 'update') return { ns: request.args?.ns }
       if (request.method === 'modelCatalog') {
         if (options.catalogAt === 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
         return options.catalog ?? defaultCatalog()
@@ -1309,4 +1317,24 @@ test('the model catalog is read from DSH 0.3 models/catalog, falling back to ses
   const fromSession = await legacy.host.models()
   assert.deepEqual(fromSession.groups.map(group => group.id), twoProviderCatalog().groups.map(group => group.id))
   assert.ok(legacy.calls.some(entry => entry.namespace === 'models' && entry.method === 'catalog'), 'the new address is tried first')
+})
+
+test('setDefaultModel writes agent-default-model through settings/update, carrying the effort', async () => {
+  const { host, calls } = build({}, { catalogAt: 'models' })
+  const outcome = await host.setDefaultModel({ model: 'm', provider: 'p' })
+  assert.deepEqual(outcome, { ok: true, provider: 'p', model: 'm', reasoningEffort: 'off' })
+  const update = calls.find(call => call.namespace === 'settings' && call.method === 'update')
+  assert.deepEqual(update.args, { ns: 'agent-default-model', patch: { provider: 'p', model: 'm', reasoningEffort: 'off' }, expectedRevision: 7 })
+})
+
+test('setDefaultModel refuses an unknown model, a read-only profile and a missing entry without writing', async () => {
+  const unknown = build({}, { catalogAt: 'models' })
+  assert.equal((await unknown.host.setDefaultModel({ model: 'nope', provider: 'p' })).ok, false)
+  const readOnly = build({}, { catalogAt: 'models', settingsDescribe: { writable: false, namespaces: [] } })
+  assert.equal((await readOnly.host.setDefaultModel({ model: 'm', provider: 'p' })).ok, false)
+  const missing = build({}, { catalogAt: 'models', settingsDescribe: { writable: true, namespaces: [] } })
+  assert.equal((await missing.host.setDefaultModel({ model: 'm', provider: 'p' })).ok, false)
+  for (const { calls } of [unknown, readOnly, missing]) {
+    assert.equal(calls.some(call => call.namespace === 'settings' && call.method === 'update'), false)
+  }
 })

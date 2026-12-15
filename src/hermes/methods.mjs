@@ -148,6 +148,25 @@ export function compressReplyOf(execution) {
 }
 
 /**
+ * One Hermes project from a DSH workspace.
+ * @param {object} workspace facade workspace entry.
+ * @returns {object} project.
+ */
+function projectOf(workspace) {
+  const id = String(workspace?.id ?? workspace?.path ?? '')
+  const sessionIds = Array.isArray(workspace?.sessionIds) ? workspace.sessionIds.map(String) : []
+  return {
+    id,
+    label: String(workspace?.name ?? id),
+    path: String(workspace?.path ?? ''),
+    sessionIds,
+    sessionCount: sessionIds.length,
+    isAuto: false,
+    isNoProject: false,
+  }
+}
+
+/**
  * Create the method table.
  * @param {object} options options.
  * @param {object} options.backend facade client.
@@ -587,6 +606,59 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         const resolved = requests.resolve(id, { answer: result.answer ?? result.value ?? '' }, 'resolved')
         return { status: resolved ? 'ok' : 'expired' }
       }
+      case 'clarify.respond': {
+        // The method-call answer (Redde answers a clarify this way from a
+        // notification, or one replayed after a reconnect); a live reverse
+        // request is answered with its response frame instead.
+        const requestId = String(p.request_id ?? '')
+        if (requestId.length === 0) throw rpcError(-32602, 'request_id required')
+        const resolved = requests.resolve(requestId, { answer: String(p.answer ?? '') }, 'resolved')
+        return { status: resolved ? 'ok' : 'expired' }
+      }
+      case 'slash.exec':
+        // Hermes's own slash worker. DSH runs commands through the host command
+        // service, which command.dispatch drives; 4018 is Hermes's "use
+        // command.dispatch" answer, and Redde retries there on it.
+        throw rpcError(4018, 'Run this command through command.dispatch')
+      case 'complete.slash': {
+        // Redde's composer completion for a draft starting with "/": the same
+        // catalogue commands.catalog serves, matched on the command name.
+        const text = typeof p.text === 'string' ? p.text : ''
+        if (!text.startsWith('/') || /\s/.test(text)) return { items: [], replace_from: 1 }
+        const typed = text.slice(1).toLowerCase()
+        const reply = await backend.call('GET', '/api/commands')
+        const catalog = commandsOf(reply.json ?? {}, [HOST_GOAL_COMMAND])
+        const items = []
+        for (const pair of Array.isArray(catalog?.pairs) ? catalog.pairs : []) {
+          const name = String(pair?.[0] ?? '').replace(/^\/+/, '')
+          if (name.length === 0 || !name.toLowerCase().startsWith(typed)) continue
+          const hint = typeof pair?.[2] === 'string' && pair[2].length > 0 ? ' ' + pair[2] : ''
+          items.push({ text: name, display: '/' + name + hint, meta: String(pair?.[1] ?? ''), kind: 'command' })
+        }
+        return { items, replace_from: 1 }
+      }
+      case 'profiles.configure': {
+        // Redde's "Make default" (model picker) and Edit Bot for the main agent.
+        // DSH has one profile; its model is the deployment default
+        // (`agent-default-model`). Nothing else here maps onto DSH, so every
+        // other section reports applied:false instead of pretending it was kept.
+        const name = p.name === undefined || p.name === null || p.name === '' ? PROFILE_NAME : String(p.name)
+        if (name !== PROFILE_NAME) {
+          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + name + '"')
+        }
+        const applied = {}
+        if (typeof p.model === 'string' && p.model.length > 0) {
+          if (typeof host?.setDefaultModel !== 'function') throw rpcError(-32601, 'Changing the default model is not available on this host')
+          const outcome = await host.setDefaultModel({ model: p.model, provider: typeof p.provider === 'string' ? p.provider : undefined })
+          if (outcome?.ok !== true) throw rpcError(-32000, String(outcome?.reason ?? 'The default model was not changed.'))
+          applied.model = true
+        }
+        if (p.soul !== undefined) applied.soul = false
+        if (p.description !== undefined) applied.description = false
+        if (p.enabled_toolsets !== undefined) applied.toolsets = false
+        if (p.ui_meta !== undefined) applied.ui_meta = false
+        return { ok: true, name, applied }
+      }
       case 'clarify.lock': {
         const requestId = String(p.request_id ?? '')
         const resolved = requests.resolve(requestId, { answer: String(p.answer ?? '') }, 'resolved')
@@ -699,20 +771,35 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // their session membership is what the client draws its lanes from.
         const reply = await backend.call('GET', '/api/workspaces')
         const workspaces = Array.isArray(reply.json?.workspaces) ? reply.json.workspaces : []
+        return { projects: workspaces.map(projectOf) }
+      }
+      case 'projects.project_sessions': {
+        // One project with its sessions, in the tree's repos[].groups[] lanes.
+        // Redde opens a project with this (Hermex draws its lanes from the
+        // tree's sessionIds instead). DSH has no repos or branches inside a
+        // workspace, so it is one repo with one `main` lane.
+        const projectId = String(p.project_id ?? '')
+        if (projectId.length === 0) throw rpcError(-32602, 'project_id required')
+        const reply = await backend.call('GET', '/api/workspaces')
+        const workspaces = Array.isArray(reply.json?.workspaces) ? reply.json.workspaces : []
+        const workspace = workspaces.find(entry => String(entry?.id ?? entry?.path ?? '') === projectId)
+        if (workspace === undefined) throw rpcError(-32602, 'project not found: ' + projectId)
+        const project = projectOf(workspace)
+        const members = new Set(project.sessionIds)
+        const listed = await backend.call('GET', '/api/sessions', { query: { include_archived: 1 } })
+        if (listed.status !== 200) throw new Error('session list failed (HTTP ' + listed.status + ')')
+        const rows = (Array.isArray(listed.json?.sessions) ? listed.json.sessions : [])
+          .filter(item => item?.archived !== true && members.has(String(item?.session_id ?? item?.sessionId ?? '')))
+          .sort((left, right) =>
+            Number(right.last_message_at ?? right.updated_at ?? 0) - Number(left.last_message_at ?? left.updated_at ?? 0))
+          .map(sessionRowOf)
+        const lastActive = rows.reduce((newest, row) => Math.max(newest, Number(row.last_active ?? 0)), 0)
         return {
-          projects: workspaces.map(workspace => {
-            const id = String(workspace?.id ?? workspace?.path ?? '')
-            const sessionIds = Array.isArray(workspace?.sessionIds) ? workspace.sessionIds.map(String) : []
-            return {
-              id,
-              label: String(workspace?.name ?? id),
-              path: String(workspace?.path ?? ''),
-              sessionIds,
-              sessionCount: sessionIds.length,
-              isAuto: false,
-              isNoProject: false,
-            }
-          }),
+          project: {
+            ...project,
+            ...(lastActive > 0 ? { lastActive } : {}),
+            repos: [{ id: project.id, label: project.label, groups: [{ id: 'main', label: 'main', sessions: rows }] }],
+          },
         }
       }
       case 'config.set': {

@@ -140,8 +140,10 @@ Both listeners share the password file, the cookie secret and the state director
 
 **Redde** (iOS, App Store) works on the same listener: add the server as a **Hermes Dashboard**
 with the `:9121` (or `:9444` serve) address and the facade password; the username is not checked.
-Chat, history, approvals and clarifications work. Redde's gateway admin (MCP servers, logs,
-restart/update), Kanban, sudo/secret prompts and the screen (`display.*`) are not served.
+Chat, history, approvals and clarifications, slash commands and their completion, projects and
+the model picker's Make Default work. Redde's bots and groups (`profiles.create`, `groups.*`),
+gateway admin (MCP servers, logs, restart/update), Kanban, sudo/secret prompts and the screen
+(`display.*`) are not served.
 Expose the second one with `tailscale serve --bg --https=9444 http://127.0.0.1:9121`
 and add it in Hermex as its own server.
 

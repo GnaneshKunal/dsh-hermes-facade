@@ -25,6 +25,22 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   - **`GET /api/profiles/sessions`** (All Profiles, archived chats) answered
     404. It now serves the session list for `all` and `default`, and is empty
     for any other profile.
+  - **Projects.** `projects.project_sessions` (opening a project) answered
+    -32601. It now returns the workspace with its sessions in one `main` lane.
+  - **Make default.** `profiles.configure` with a model writes DSH's
+    deployment default (the `agent-default-model` entry, through
+    `settings/update` with its revision), carrying the reasoning effort over.
+    Personality, description, toolsets and bot settings report
+    `applied: false`; any profile but `default` is refused (4001).
+  - **Slash commands.** `slash.exec` answered -32601, so every `/command`
+    failed. It now answers 4018, Hermes's "use command.dispatch", and Redde
+    runs the command there. `complete.slash` serves the `/` completion from
+    the command catalogue.
+  - **`clarify.respond`** (a question answered from a notification or after a
+    reconnect) resolves the open request like `clarify.lock`.
+  - **Tasks blueprints and toolsets.** `GET /api/cron/blueprints` and
+    `GET /api/tools/toolsets` answer empty lists instead of 404; their writes
+    are refused with a reason.
 
 
 Catch-up with Hermex 2.2–2.5 on the Hermes listener (`:9121`), checked against
