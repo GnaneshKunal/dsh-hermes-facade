@@ -76,6 +76,78 @@ function goalLineOf(argument) {
 }
 
 /**
+ * The `setup.status` reply for one DSH model catalog.
+ *
+ * `provider_configured` is reported only when the catalog settles it:
+ * `true` when any provider route is routable, `false` when none is and no
+ * provider failed to list, and absent otherwise. `routableProviders` is DSH's
+ * own answer; a host too old to send it falls back to the provider groups that
+ * list at least one model, which is how DSH derives that field.
+ *
+ * @param {object} catalog `session/modelCatalog` value (`{}` when the read failed).
+ * @returns {{provider_configured?: boolean}} reply.
+ */
+export function setupStatusOf(catalog) {
+  const value = catalog !== null && typeof catalog === 'object' ? catalog : {}
+  let routable
+  if (Array.isArray(value.routableProviders)) {
+    routable = value.routableProviders.filter(id => typeof id === 'string' && id.length > 0)
+  } else if (Array.isArray(value.groups)) {
+    routable = value.groups.filter(group => Array.isArray(group?.models) && group.models.length > 0)
+  }
+  if (routable === undefined) return {}
+  if (routable.length > 0) return { provider_configured: true }
+  const failures = Array.isArray(value.failures) ? value.failures : []
+  return failures.length === 0 ? { provider_configured: false } : {}
+}
+
+/** DSH `/compact`'s success line (dsh-command-compact `executeCompact`). */
+const COMPACTED_LINE = /^Compacted (\d+) history items? \(~(\d+) tokens\)\.?$/
+
+/**
+ * The `session.compress` reply for one DSH `/compact` execution.
+ *
+ * Hermex 2.5.0's Hermes chat reads the reply in
+ * `HermesChatTurnCoordinator.compress` (non-canonical branch):
+ * `status:"compressed"` with a non-zero `removed` reloads the transcript and
+ * notes `summary.headline` / `summary.token_line`; `compressed` with
+ * `removed:0`, or `aborted`, leaves the chat as it is and shows the first of
+ * `message`, `summary.note`, `summary.headline`. Anything else is treated as
+ * an unsupported host.
+ *
+ * DSH's command answers one human line, and that line is its whole wire
+ * contract: `Compacted N history items (~T tokens).`, `No compactable history
+ * yet.`, or an error such as the busy refusal while a turn runs. A success
+ * line that does not parse still compacted, so it reloads (no `removed`,
+ * which the client reads as non-zero) with DSH's own words as the headline.
+ *
+ * @param {{result?: {kind?: string, text?: string}}|undefined} execution host command execution.
+ * @returns {object} session.compress reply.
+ */
+export function compressReplyOf(execution) {
+  const kind = execution?.result?.kind
+  const text = typeof execution?.result?.text === 'string' ? execution.result.text.trim() : ''
+  if (kind !== 'success') {
+    return { status: 'aborted', message: text.length > 0 ? text : 'Compaction was refused.' }
+  }
+  const match = COMPACTED_LINE.exec(text)
+  if (match !== null) {
+    const removed = Number.parseInt(match[1], 10)
+    if (removed === 0) return { status: 'compressed', removed: 0, message: text }
+    return {
+      status: 'compressed',
+      removed,
+      summary: {
+        headline: 'Compacted ' + removed + ' history ' + (removed === 1 ? 'item' : 'items'),
+        token_line: '~' + match[2] + ' tokens condensed',
+      },
+    }
+  }
+  if (/^No compactable history/i.test(text)) return { status: 'compressed', removed: 0, message: text }
+  return { status: 'compressed', summary: { headline: text.length > 0 ? text : 'Context compacted' } }
+}
+
+/**
  * Create the method table.
  * @param {object} options options.
  * @param {object} options.backend facade client.
@@ -288,7 +360,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
   async function publishGoalControl(sessionId) {
     if (typeof host?.sessionGoal !== 'function') return
     try {
-      const projection = await host.sessionGoal(sessionId)
+      const projection = await host.sessionGoal(sessions.resolve(sessionId))
       hub.publish('session.control.update', { control: controlOf(projection).control }, sessionId)
     } catch (error) {
       logger.warn?.('hermes-gateway: goal control update failed: ' + String(error?.message ?? error))
@@ -552,7 +624,8 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
           if (translated.refusal !== undefined) throw rpcError(-32000, translated.refusal)
           line = translated.line
         }
-        const execution = await host.executeCommand({ sessionId, line })
+        // DSH knows a promoted draft only by its promoted id.
+        const execution = await host.executeCommand({ sessionId: sessions.resolve(sessionId), line })
         if (execution === undefined) throw rpcError(-32000, 'Unknown command: /' + name)
         const text = typeof execution.result?.text === 'string' ? execution.result.text : ''
         // A command the host refused is a refusal. Answering "exec" would show
@@ -565,6 +638,47 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // /goal creates the goal and the goal round driver continues it, so the
         // phone must not also submit a kickoff prompt ("send").
         return { type: 'exec', output: text }
+      }
+      case 'session.compress': {
+        // Hermex's /compress (and its /compact alias) on a Hermes chat. DSH has
+        // a real manual compaction, the `/compact` command (dsh-command-compact),
+        // run here through the host's command execution exactly as /goal is.
+        // It takes no focus topic, so a focused request is refused rather than
+        // silently compacting something else; it refuses on its own while a
+        // turn or another compaction runs.
+        const sessionId = typeof params.session_id === 'string' && params.session_id.length > 0 ? params.session_id : undefined
+        if (sessionId === undefined) throw rpcError(-32602, 'session.compress needs a session_id')
+        const profile = params.profile === undefined || params.profile === null || params.profile === '' ? PROFILE_NAME : String(params.profile)
+        if (profile !== PROFILE_NAME) {
+          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + profile + '"')
+        }
+        if (typeof host?.executeCommand !== 'function') {
+          throw rpcError(-32601, 'session.compress is not available on this host')
+        }
+        const focus = typeof params.focus_topic === 'string' ? params.focus_topic.trim() : ''
+        if (focus.length > 0) {
+          return { status: 'aborted', message: 'DeepSeek Harness compacts without a focus topic. Send /compress on its own.' }
+        }
+        // An unpromoted draft has no DSH session and so no history yet.
+        if (sessions.draft(sessionId) !== undefined && sessions.resolve(sessionId) === sessionId) {
+          return { status: 'compressed', removed: 0, message: 'No compactable history yet.' }
+        }
+        // No turn stream is attached to an idle chat, so DSH's own
+        // compaction/start and compaction/end never reach the socket here. The
+        // bracket is published around the command instead: "Compacting
+        // context" shows while DSH condenses and ends when it returns
+        // (HermesChatTurnCoordinator.swift:1083-1095).
+        hub.publish('status.update', { kind: 'compacting', text: 'Compacting context' }, sessionId)
+        let execution
+        try {
+          // The phone may still hold the draft id of a chat promoted on its
+          // first prompt; DSH knows only the promoted id.
+          execution = await host.executeCommand({ sessionId: sessions.resolve(sessionId), line: '/compact' })
+        } finally {
+          hub.publish('status.update', { kind: 'compacted', text: 'Context compacted' }, sessionId)
+        }
+        if (execution === undefined) throw rpcError(-32601, 'This DeepSeek Harness has no /compact command')
+        return compressReplyOf(execution)
       }
       case 'projects.tree': {
         // Hermes projects are host folders: DSH workspaces are exactly that, and
@@ -658,7 +772,35 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (typeof host?.sessionGoal !== 'function') throw rpcError(-32601, 'session.control.read is not available on this host')
         // The goal only: DSH has no loop or heartbeat domain, so their keys are
         // absent (never empty objects) and the phone offers no Pause/Resume.
-        return controlOf(await host.sessionGoal(sessionId))
+        return controlOf(await host.sessionGoal(sessions.resolve(sessionId)))
+      }
+      case 'setup.status': {
+        // Hermex 2.5.0's session list asks this once per connect, on refresh and
+        // on a Profile switch, and shows "No model provider yet. Add an API key
+        // so Hermes can answer." only when the reply says `provider_configured:
+        // false` (`SessionListViewModel.swift:2116-2126`). A missing field shows
+        // nothing, and -32601 stops the reads for this socket.
+        //
+        // DSH answers the question itself: `session/modelCatalog`'s
+        // `routableProviders` lists the provider routes with at least one
+        // available model (session-controller `types.ts` ModelCatalog), and every
+        // DSH provider offers no models until its credential resolves (pi-ai
+        // returns [] on MISSING_CREDENTIAL; the DeepSeek API-key and account
+        // providers return [] when unauthenticated). An empty list is therefore
+        // "no working provider", and a non-empty one is a provider that can
+        // answer. Two cases stay unknown and omit the field rather than guess: a
+        // catalog that could not be read at all, and a catalog with no routable
+        // provider but a provider whose listing failed (it may well have a key).
+        if (typeof host?.models !== 'function') {
+          throw rpcError(-32601, 'setup.status is not available on this host')
+        }
+        const requested = p.profile === undefined || p.profile === null || p.profile === '' ? PROFILE_NAME : String(p.profile)
+        // A Webapp host answers a Profile it does not have with 4001
+        // profile_mismatch; this host has exactly one.
+        if (requested !== PROFILE_NAME) {
+          throw rpcError(4001, 'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + requested + '"')
+        }
+        return setupStatusOf(await host.models())
       }
       case 'plugins.manage': {
         // Hermex 2.1.0 drives Settings -> Server -> Plugins entirely through this

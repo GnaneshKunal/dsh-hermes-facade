@@ -18,6 +18,16 @@ import { usageOf } from './shapes.mjs'
 const REQUEST_TTL_MS = 10 * 60 * 1000
 
 /**
+ * The notice key a failed compaction is shown under. One key per session, so
+ * a second failure replaces the first in place and a committed compaction
+ * withdraws it with one `notification.clear`.
+ */
+export const COMPACTION_FAILED_KEY = 'compaction.failed'
+
+/** Longest first line of an error drawn in a notice; the rest is its `detail`. */
+const NOTICE_LINE_MAX = 200
+
+/**
  * Parse an SSE data payload.
  * @param {string} data raw data.
  * @returns {object} parsed object, or {}.
@@ -104,6 +114,63 @@ export function createTurnRunner({
    * state, so a status read during the gap draws Working instead of nothing.
    */
   const starting = new Set()
+  /**
+   * Sessions showing the failed-compaction notice, so the next compaction that
+   * commits can withdraw it. Process memory only: a restart starts a new replay
+   * epoch, and the client drops a previous epoch's notices on its own.
+   */
+  const compactionNotices = new Set()
+
+  /**
+   * Republish one DSH compaction bracket as the host's compaction vocabulary.
+   *
+   * Hermex 2.5.0 reads compaction from `status.update`, not from a notice
+   * (`HermesChatTurnCoordinator.swift:1083-1095`): `kind:"compacting"` turns
+   * the tail row into "Compacting context · 1m 3s", and `kind:"compacted"`
+   * returns it to "Working for …". The client also ends the label on the
+   * turn's next output and on `message.complete`, so a start whose end never
+   * arrives cannot leave it stuck.
+   *
+   * A compaction whose end carries DSH's error chain still ends the label, and
+   * the failure is shown as a standing warning notice, which is what DSH's own
+   * chat does with the same field (an error status row on the compaction).
+   * The notice uses the shape `HermesHostNotices.show` decodes
+   * (`HermesChatRequests.swift:593-619`): `key` identifies it, `text` is the
+   * one line drawn, `level` `warn` reads as a warning, `detail` opens the full
+   * error chain on a tap. It carries no `kind:"ttl"`, so a replay restores it
+   * until the next committed compaction clears it by `key`.
+   *
+   * @param {string} sessionId session id.
+   * @param {object} data facade `compaction` payload `{phase, error?}`.
+   * @returns {void}
+   */
+  function publishCompaction(sessionId, data) {
+    if (data.phase === 'start') {
+      hub.publish('status.update', { kind: 'compacting', text: 'Compacting context' }, sessionId)
+      return
+    }
+    if (data.phase !== 'end') return
+    const error = typeof data.error === 'string' ? data.error.trim() : ''
+    if (error.length === 0) {
+      hub.publish('status.update', { kind: 'compacted', text: 'Context compacted' }, sessionId)
+      if (compactionNotices.delete(sessionId)) {
+        hub.publish('notification.clear', { key: COMPACTION_FAILED_KEY }, sessionId)
+      }
+      return
+    }
+    // "compacted" is the only kind that ends the label mid-turn; the notice,
+    // not the status text, is what tells the user the attempt did not commit.
+    hub.publish('status.update', { kind: 'compacted', text: 'Context compaction failed' }, sessionId)
+    const firstLine = error.split('\n')[0].trim()
+    const headline = firstLine.length > NOTICE_LINE_MAX ? firstLine.slice(0, NOTICE_LINE_MAX - 1) + '…' : firstLine
+    hub.publish('notification.show', {
+      key: COMPACTION_FAILED_KEY,
+      text: 'Context compaction failed: ' + headline,
+      level: 'warn',
+      ...(headline !== error ? { detail: error } : {}),
+    }, sessionId)
+    compactionNotices.add(sessionId)
+  }
 
   /**
    * Whether a turn is running for a session.
@@ -237,6 +304,8 @@ export function createTurnRunner({
           if (typeof data.title === 'string' && data.title.length > 0) {
             hub.publish('session.title', { session_id: sessionId, title: data.title }, sessionId)
           }
+        } else if (frame.event === 'compaction') {
+          publishCompaction(sessionId, data)
         } else if (frame.event === 'usage') {
           // The facade's Legacy snapshot shape → the host's context-window
           // vocabulary, which is what the app's ring reads.

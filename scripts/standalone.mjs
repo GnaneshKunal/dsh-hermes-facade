@@ -58,6 +58,8 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
   const sessions = new Map()
   const queues = new Map()
   const listeners = new Set()
+  /** Catalogue change listeners, mirroring src/host.mjs onChange. */
+  const changeListeners = new Set()
   let sessionUsageOverride
   const schedules = new Map()
   let scheduleSequence = 0
@@ -140,11 +142,26 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
     return sessions.get(sessionId)
   }
 
+  /**
+   * Announce a catalogue change, as DSH's schedule/changed, skills/change and
+   * workspace/follow increments do for the real host adapter.
+   * @param {'cron'|'projects'|'skills'} kind catalogue.
+   * @returns {void}
+   */
+  function changed(kind) {
+    for (const listener of changeListeners) listener(kind)
+  }
+
   ensure('sess-mock')
 
   return {
     setClientPredicate() {},
     onInteraction(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    onChange(listener) { changeListeners.add(listener); return () => changeListeners.delete(listener) },
+    /** Fire a catalogue change from outside the facade (DSH UI, agent tool). */
+    simulateChange(kind) { changed(kind) },
+    /** How many change listeners are attached (the gateway holds one). */
+    get changeListenerCount() { return changeListeners.size },
     async listSessions() { return [...sessions.values()] },
     async sessionUsage(sessionId) {
       if (!sessions.has(sessionId)) return {}
@@ -196,6 +213,7 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
       if (timing.kind === 'at') entry.scheduledAt = timing.at
       if (timing.kind === 'rrule') entry.rrule = timing.rrule
       schedules.set(entry.id, entry)
+      changed('cron')
       return entry
     },
     async editSchedule(request) {
@@ -203,6 +221,7 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
       if (request?.action === 'delete') {
         if (entry === undefined) return { id: request?.id, deleted: false, code: 'schedule_not_found' }
         schedules.delete(entry.id)
+        changed('cron')
         return { id: entry.id, deleted: true }
       }
       if (entry === undefined) return { id: request?.id, code: 'schedule_not_found' }
@@ -222,6 +241,7 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
         if (timing.kind === 'rrule') entry.rrule = timing.rrule
       }
       entry.updatedAt = new Date().toISOString()
+      changed('cron')
       return entry
     },
     async runSchedule(id) {
@@ -234,6 +254,7 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
         messageId: 'msg-' + entry.id,
         targetSessionId: 'sess-mock',
       }
+      changed('cron')
       return entry
     },
     async scheduleHistory(id, limit) {

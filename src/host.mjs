@@ -247,12 +247,25 @@ export function createDshHost({ ctx, logger = console }) {
    * Model catalog, cached briefly so a composer open does not query every
    * provider. A failed read returns the last good value (or {}) and retries on
    * the next call instead of pinning the failure.
+   *
+   * DSH 0.3 moved the catalog from `session/modelCatalog` to the settings
+   * controller's `models/catalog` (dsh-api-settings-controller `models.ts`),
+   * with the same ModelCatalog shape. Against 0.3 the old address answers
+   * nothing usable, so the model picker and `setup.status` saw an empty
+   * catalog. The new address is tried first; the old one stays as the
+   * fallback for a 0.2 host, which has no `models` namespace.
    * @returns {Promise<object>} ModelCatalog value.
    */
   async function modelCatalog() {
     if (catalogCache !== undefined && Date.now() - catalogCacheAt < CATALOG_TTL_MS) return catalogCache
     try {
-      const value = await invoke('session', 'modelCatalog', {})
+      let value
+      try {
+        value = await invoke('models', 'catalog', {})
+      } catch { value = undefined }
+      if (value === null || typeof value !== 'object' || !Array.isArray(value.groups)) {
+        value = await invoke('session', 'modelCatalog', {})
+      }
       catalogCache = value ?? {}
       catalogCacheAt = Date.now()
       return catalogCache
@@ -317,6 +330,102 @@ export function createDshHost({ ctx, logger = console }) {
     for (const listener of interactionListeners) {
       try { listener(notice) } catch { /* a broken listener must not break the host */ }
     }
+  }
+
+  /**
+   * Catalogue change listeners: each receives `'cron'`, `'projects'` or `'skills'`.
+   * @type {Set<(kind: string) => void>}
+   */
+  const changeListeners = new Set()
+  /** Disposers for the change sources, set while at least one listener exists. */
+  let changeSources
+
+  /**
+   * Tell change listeners that one host catalogue moved.
+   * @param {'cron'|'projects'|'skills'} kind catalogue that changed.
+   * @returns {void}
+   */
+  function announceChange(kind) {
+    for (const listener of changeListeners) {
+      try { listener(kind) } catch { /* a broken listener must not break the host */ }
+    }
+  }
+
+  /**
+   * Follow DSH's workspace registry for as long as `signal` is live.
+   *
+   * `workspace/follow` is a stream Remote: one baseline, then ordered
+   * increments for every committed registry write, whichever client made it
+   * (the DSH UI, an agent tool, or this facade). An `upsert`, `remove`,
+   * `order` or `replace` frame changes what `projects.tree` answers (a lane,
+   * its label or its session membership), so each one invalidates the cached
+   * baseline and announces `'projects'`. `archived` and `pinned` only move
+   * registry-global session sets, which no lane carries: they refresh the
+   * cache and announce nothing. A stream that ends or fails is reopened with
+   * a capped backoff; the baseline that reopens it is announced too, because
+   * increments may have been missed in the gap.
+   *
+   * @param {AbortSignal} signal stops the follower.
+   * @returns {Promise<void>} resolves once stopped.
+   */
+  async function followWorkspaces(signal) {
+    let delay = 1000
+    let reopened = false
+    while (!signal.aborted) {
+      try {
+        const iterable = await gateway.stream({ namespace: 'workspace', method: 'follow', peer, signal, args: {} })
+        for await (const frame of iterable) {
+          if (signal.aborted) return
+          const type = frame?.type
+          workspaceCache = undefined
+          workspaceCacheAt = 0
+          if (type === 'baseline') {
+            delay = 1000
+            if (reopened) announceChange('projects')
+            continue
+          }
+          if (type === 'upsert' || type === 'remove' || type === 'order' || type === 'replace') announceChange('projects')
+        }
+      } catch (error) {
+        if (signal.aborted) return
+        logger.warn?.('hermes-facade: workspace/follow change feed failed: ' + String(error?.message ?? error))
+      }
+      if (signal.aborted) return
+      reopened = true
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, delay)
+        timer.unref?.()
+        signal.addEventListener('abort', () => { clearTimeout(timer); resolve() }, { once: true })
+      })
+      delay = Math.min(delay * 2, 30000)
+    }
+  }
+
+  /**
+   * Attach to DSH's change signals; called when the first listener arrives.
+   *
+   * - `schedule/changed` is the schedule service's post-commit notification:
+   *   create, edit, pause/resume, delete, a run starting (its delivery is
+   *   persisted) and a run reaching idle all emit it, whoever caused them.
+   * - `skills/change` is the skill registry's invalidation: a provider, a
+   *   runtime contribution or a watched skill directory changed.
+   * - `workspace/follow` (above) carries project changes.
+   *
+   * @returns {Function} disposer.
+   */
+  function startChangeSources() {
+    const disposers = []
+    const listen = (event, kind, before) => {
+      if (typeof ctx.on !== 'function') return
+      const dispose = ctx.on(event, () => { before?.(); announceChange(kind) })
+      if (typeof dispose === 'function') disposers.push(dispose)
+    }
+    listen('schedule/changed', 'cron')
+    listen('skills/change', 'skills', () => { skillAssetCache = undefined })
+    const follower = new AbortController()
+    void followWorkspaces(follower.signal)
+    disposers.push(() => follower.abort(new Error('change feed stopped')))
+    return () => { for (const dispose of disposers.splice(0)) { try { dispose() } catch { /* already gone */ } } }
   }
 
   /**
@@ -549,6 +658,30 @@ export function createDshHost({ ctx, logger = console }) {
     onInteraction(listener) {
       interactionListeners.add(listener)
       return () => interactionListeners.delete(listener)
+    },
+
+    /**
+     * Subscribe to host catalogue changes: `'cron'` (Tasks), `'projects'`
+     * (workspaces) and `'skills'` (the skill catalogue).
+     *
+     * The DSH signals are attached on the first subscription and released
+     * with the last, so a host nobody follows holds no workspace stream open.
+     * A notice carries no detail on purpose: every consumer re-reads the
+     * catalogue, exactly as DSH's own events intend.
+     *
+     * @param {(kind: string) => void} listener listener.
+     * @returns {Function} dispose.
+     */
+    onChange(listener) {
+      changeListeners.add(listener)
+      if (changeSources === undefined) changeSources = startChangeSources()
+      return () => {
+        changeListeners.delete(listener)
+        if (changeListeners.size === 0 && changeSources !== undefined) {
+          changeSources()
+          changeSources = undefined
+        }
+      }
     },
 
     /**
@@ -1829,6 +1962,9 @@ export function createDshHost({ ctx, logger = console }) {
     dispose() {
       disposeApproval?.()
       disposeQuestions?.()
+      changeSources?.()
+      changeSources = undefined
+      changeListeners.clear()
       for (const entry of pendingApprovals.values()) entry.reject(new Error('facade shutting down'))
       for (const entry of pendingQuestions.values()) entry.reject(new Error('facade shutting down'))
       pendingApprovals.clear()

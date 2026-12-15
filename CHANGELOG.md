@@ -3,6 +3,82 @@
 Notable changes to dsh-hermes-facade. Version headings correspond to releases; unreleased
 changes accumulate at the top. Format follows [Keep a Changelog](https://keepachangelog.com).
 
+## [Unreleased]
+
+Catch-up with Hermex 2.2–2.5 on the Hermes listener (`:9121`), checked against
+the v2.5.0 client sources.
+
+### Added
+
+- **Tasks, Skills and project lanes refresh on their own (Hermex #1885).** The
+  gateway broadcasts `cron.changed`, `skills.changed` and `projects.changed`
+  in the process-wide shape `HermesChangeFeed` matches on `params.type`
+  (no session id, `seq` 0, empty payload). They are driven by DSH's own
+  signals, so a change made in the DSH UI or by an agent reaches the phone
+  too: `schedule/changed` (create, edit, pause/resume, delete, a run starting
+  or reaching idle), `skills/change` (the skill registry's invalidation) and a
+  `workspace/follow` stream (a lane added, removed, renamed, reordered or
+  refiled; pin/archive moves are not lane changes and announce nothing). The
+  stream reopens with a capped backoff and announces once after a gap. Bursts
+  coalesce to at most one frame per type every 250 ms, the 5 s workspace cache
+  is dropped on every change so `projects.tree` never answers stale lanes, and
+  the DSH listeners are attached only while the gateway runs.
+- **"Compacting context" (Hermex #1761).** DSH's `compaction/start` and
+  `compaction/end` are forwarded and turned into `status.update`
+  `compacting` / `compacted`, so a long chat that compacts mid-turn no longer
+  looks stalled. A compaction that ends with DSH's error chain also shows a
+  standing `notification.show` warning (`key:"compaction.failed"`, with the
+  full chain as `detail`), which the next successful compaction withdraws with
+  `notification.clear`.
+- **`/compress` and `/compact` on a Hermes chat (`session.compress`).** They
+  run DSH's own manual compaction (the `/compact` command of
+  `dsh-command-compact`, through the host's command execution as `/goal`
+  is). "Compacting context" shows while DSH condenses, the reply carries
+  the condensed item count and tokens, and the transcript reloads. DSH's busy
+  refusal (a turn or another compaction running) is passed through, a focus
+  topic is refused because DSH's `/compact` takes none, and an unpromoted
+  draft answers "No compactable history yet."
+- **`setup.status` (Hermex #1893).** It answers `provider_configured` from
+  DSH's model catalog: `true` when a provider route is routable, `false` when
+  none is and no provider failed to list (a DSH provider lists no models until
+  its credential resolves), and omits the field when it cannot tell, so a new
+  host shows "No model provider yet" only when that is true. A Profile other
+  than `default` is `4001`.
+- **Create Pull Request from the Git menu (Hermex #1873).** `ship-info` now
+  answers `{ghReady, pr}`: `ghReady` only when `gh` is installed and signed in
+  for the remote's host, `pr` from `gh pr view`. `POST
+  /api/git/review/create-pr` takes `{path}` (the client sends nothing else),
+  pushes the branch with the existing push-target rules, then runs
+  `gh pr create --fill`, and answers `{ok, url}`. `gh-auth` reports
+  `{available, authenticated, host}`. It is refused with `409` during a turn,
+  on the default branch and on a detached HEAD; a `gh` failure is a `400` whose
+  text has tokens, URL credentials and host paths redacted. `gh` runs through
+  `execFile` under the git fence, with timeouts, prompts off and `GH_REPO` /
+  `GH_HOST` / editor / browser / debug variables removed.
+
+### Fixed
+
+- **Create PR never pushes onto the default branch.** A topic branch made with
+  `git switch -c topic origin/main` tracks `main`; create-pr now pushes
+  `<branch>:<branch>` (with `-u` when the upstream differs) and passes
+  `--head` to `gh pr create`.
+- **`/goal` on a chat's first session.** The phone keeps a chat's draft id
+  after its first prompt; `command.dispatch` and `session.control.read`
+  passed it to DSH, which answered "session not found". They now resolve the
+  promoted id, as the other methods do.
+- **The model picker was empty on DSH 0.3.** DSH 0.3 moved the model catalog
+  from `session/modelCatalog` to the settings controller's `models/catalog`
+  (same shape), so `model.options`, `/api/models` and `setup.status` saw no
+  providers. The catalog is now read from `models/catalog`, with
+  `session/modelCatalog` kept as the fallback for a 0.2 host.
+
+### Not done, on purpose
+
+- No `model_switch.dropped`, credits or `/login` notices: DSH has no such
+  signal (`config.set model` applies at once and is never deferred).
+- Folder and website approval cards (Hermex #1911) stay as command cards: a
+  DSH approval request names no path or host.
+
 ## [0.3.0] - 2026-11-18
 
 ### Added

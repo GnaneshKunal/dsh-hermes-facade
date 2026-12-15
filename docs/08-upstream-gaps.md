@@ -42,7 +42,7 @@ and keep the old evidence in the PR/CHANGELOG rather than deleting it silently.
 | **Fast / yolo / personality** | model controls | DSH has no such config; approvals mode is not exposed | key-level refusal so the control reverts | **UPSTREAM** | a DSH config primitive for those modes |
 | **`@path` completion** | path completion in the composer | no client-visible complete.path RPC | `complete.path` answers `-32601` | **UPSTREAM** | a DSH path-completion RPC |
 | **Usage Messages total** | a message count | no message-count projection | `insights.get` returns `{messages:0}` (labelled approximate) | **UPSTREAM** | a DSH message-count projection |
-| **Git pull-request creation** | "create PR" ship flow | no PR/GitHub primitive; `ship-info` has no PR | `{pr:null}`; no PR is created | **FACADE / external** | a gh/GitHub integration or an explicit non-goal |
+| **Git pull-request creation** | "create PR" ship flow | no PR/GitHub primitive in DSH; the facade uses the host's `gh` | `ship-info` answers `{ghReady, pr}` from `gh auth status` / `gh pr view`; `create-pr` pushes, then runs `gh pr create --fill` (Hermex sends only `{path}`) | **SUPPORTED** | — (needs `gh` installed and signed in on the host) |
 | **Kanban** | boards and cards | no Kanban store/workers | config 404 → clean "unavailable" | **NON-GOAL** | — |
 | **Push notifications / Live Activity** | APNs relay | external `hermex-push` relay + APNs | not served | **NON-GOAL** | — |
 | **Bot screen / `display.*`** | a host-rendered screen | external `hermex-screen` | not served | **NON-GOAL** | — |

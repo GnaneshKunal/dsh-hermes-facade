@@ -8,7 +8,9 @@ import test from 'node:test'
 import { createFacadeServer } from '../src/server.mjs'
 import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
+import { compressReplyOf, setupStatusOf } from '../src/hermes/methods.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
+import { installFakeGh } from './fake-gh.mjs'
 
 /**
  * Boot the facade and the gateway on ephemeral ports.
@@ -1986,6 +1988,79 @@ test('Git writes stage and commit through the listener, and refuse while a turn 
   }
 })
 
+test('Create Pull Request: ship-info, gh-auth and create-pr through the listener, refused while a turn runs', async () => {
+  const repo = mkdtempSync(join(tmpdir(), 'hermes-git-pr-route-'))
+  const bare = mkdtempSync(join(tmpdir(), 'hermes-git-pr-route-bare-'))
+  const chatFolder = join(repo, 'project')
+  mkdirSync(chatFolder)
+  const identity = ['-c', 'user.email=test@example.invalid', '-c', 'user.name=Test', '-c', 'commit.gpgsign=false']
+  execFileSync('git', ['init', '-q', '--bare'], { cwd: bare })
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo })
+  writeFileSync(join(repo, 'README.md'), 'one\n')
+  execFileSync('git', ['add', '.'], { cwd: repo })
+  execFileSync('git', [...identity, 'commit', '-qm', 'initial'], { cwd: repo })
+  // origin names github.com for gh, but pushes go to a local bare repository.
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/o/r.git'], { cwd: repo })
+  execFileSync('git', ['config', 'remote.origin.pushurl', bare], { cwd: repo })
+  execFileSync('git', ['push', '-q', 'origin', 'main:main'], { cwd: repo })
+  execFileSync('git', ['switch', '-q', '-c', 'feature'], { cwd: repo })
+  writeFileSync(join(repo, 'README.md'), 'two\n')
+  execFileSync('git', [...identity, 'commit', '-qam', 'change readme'], { cwd: repo })
+  const gh = installFakeGh()
+  const harness = await boot({ hostCwd: chatFolder })
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('session.create', { profile: 'default', cwd: chatFolder })
+      const repoRoot = (await api(harness.base, '/api/fs/git-root?path=' + encodeURIComponent(chatFolder), { cookie })).json.root
+      const enc = encodeURIComponent
+
+      const auth = await api(harness.base, '/api/git/gh-auth?path=' + enc(repoRoot), { cookie })
+      assert.deepEqual(auth.json, { available: true, authenticated: true, host: 'github.com' })
+      const before = await api(harness.base, '/api/git/review/ship-info?path=' + enc(repoRoot), { cookie })
+      assert.equal(before.status, 200)
+      assert.deepEqual(before.json, { ghReady: true, pr: null })
+      const branchRows = (await api(harness.base, '/api/git/branches?path=' + enc(repoRoot), { cookie })).json.branches
+      assert.equal(branchRows.find(row => row.name === 'feature').isDefault, false)
+      // Outside the fence is refused like every Git read.
+      const outside = await api(harness.base, '/api/git/review/ship-info?path=' + enc(bare), { cookie })
+      assert.equal(outside.status, 403)
+
+      harness.host.setTurnDelay(400)
+      await socket.call('prompt.submit', { session_id: 'sess-mock', text: 'hold' })
+      await socket.waitFor(frame => frame.params?.type === 'message.start')
+      const busy = await api(harness.base, '/api/git/review/create-pr', { method: 'POST', cookie, body: { path: repoRoot } })
+      assert.equal(busy.status, 409)
+      assert.equal(gh.calls().filter(call => call.startsWith('pr create')).length, 0)
+      await socket.waitFor(frame => frame.params?.type === 'message.complete')
+
+      const created = await api(harness.base, '/api/git/review/create-pr', { method: 'POST', cookie, body: { path: repoRoot } })
+      assert.equal(created.status, 200)
+      assert.deepEqual(created.json, { ok: true, url: 'https://github.com/o/r/pull/12' })
+      assert.equal(
+        execFileSync('git', ['rev-parse', 'feature'], { cwd: bare, encoding: 'utf8' }).trim(),
+        execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(),
+      )
+
+      writeFileSync(join(gh.dir, 'pr.json'), JSON.stringify({ number: 12, url: 'https://github.com/o/r/pull/12', state: 'OPEN' }))
+      const after = await api(harness.base, '/api/git/review/ship-info?path=' + enc(repoRoot), { cookie })
+      assert.equal(after.json.ghReady, true)
+      assert.equal(after.json.pr.number, 12)
+      assert.equal(after.json.pr.state, 'OPEN')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+    gh.restore()
+    rmSync(repo, { recursive: true, force: true })
+    rmSync(bare, { recursive: true, force: true })
+  }
+})
+
 test('session search returns id, content and title matches on both listeners', async () => {
   const harness = await boot()
   try {
@@ -3258,6 +3333,324 @@ test('a screen reattaching mid-turn replays the active turn instead of a hole', 
       const settled = (await socket.call('session.events.since', { session_id: 'sess-mock', last_seen: turnStart - 1 })).result
       assert.equal(settled.truncated, true)
       assert.ok(settled.events.length <= 40, 'the ring is back to the quiet retention')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('Tasks, projects and skills changes reach the socket as empty, coalesced events', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const of = type => socket.frames.filter(frame => frame.params?.type === type)
+      /**
+       * Wait until a type has been seen `count` times.
+       * @param {string} type event type.
+       * @param {number} count wanted count.
+       * @returns {Promise<void>} resolves once seen.
+       */
+      const seen = async (type, count) => {
+        const deadline = Date.now() + 3000
+        while (of(type).length < count && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10))
+        assert.equal(of(type).length, count, type + ' should have arrived ' + count + ' time(s)')
+      }
+
+      // Each Tasks mutation the phone makes announces cron.changed.
+      const created = await api(harness.base, '/api/cron/jobs', { cookie, method: 'POST', body: { prompt: 'Summarise', schedule: 'every 5m' } })
+      assert.equal(created.status, 200)
+      const id = created.json.id
+      await seen('cron.changed', 1)
+      // The frame is the process-wide shape the client matches on params.type
+      // alone (HermesChangeFeed.swift:32): no session id, seq 0, empty payload.
+      assert.deepEqual(of('cron.changed')[0], {
+        jsonrpc: '2.0', method: 'event', params: { type: 'cron.changed', seq: 0, payload: {} },
+      })
+      const steps = [
+        ['PUT', '/api/cron/jobs/' + id, { updates: { name: 'Renamed' } }],
+        ['POST', '/api/cron/jobs/' + id + '/pause', {}],
+        ['POST', '/api/cron/jobs/' + id + '/resume', {}],
+        ['POST', '/api/cron/jobs/' + id + '/trigger', {}],
+        ['DELETE', '/api/cron/jobs/' + id, undefined],
+      ]
+      let expected = 1
+      for (const [method, path, body] of steps) {
+        const reply = await api(harness.base, path, { cookie, method, ...(body === undefined ? {} : { body }) })
+        assert.equal(reply.status, 200, method + ' ' + path)
+        expected += 1
+        await seen('cron.changed', expected)
+      }
+
+      // Reads change nothing and announce nothing.
+      await api(harness.base, '/api/cron/jobs', { cookie })
+      await new Promise(resolve => setTimeout(resolve, 400))
+      assert.equal(of('cron.changed').length, expected)
+
+      // A burst from the host (a run persisting its delivery, then reaching
+      // idle) is folded into one frame.
+      for (let index = 0; index < 5; index += 1) harness.host.simulateChange('cron')
+      await seen('cron.changed', expected + 1)
+      await new Promise(resolve => setTimeout(resolve, 400))
+      assert.equal(of('cron.changed').length, expected + 1, 'a burst sends one frame')
+
+      // Project and skill changes made outside the phone are announced too.
+      harness.host.simulateChange('projects')
+      harness.host.simulateChange('skills')
+      await seen('projects.changed', 1)
+      await seen('skills.changed', 1)
+      assert.deepEqual(of('skills.changed')[0].params, { type: 'skills.changed', seq: 0, payload: {} })
+
+      // An unknown kind is not invented into an event.
+      harness.host.simulateChange('memory')
+      await new Promise(resolve => setTimeout(resolve, 400))
+      assert.equal(socket.frames.some(frame => frame.params?.type === 'memory.changed'), false)
+
+      // Live notices, not session history: nothing to replay.
+      const replay = await socket.call('session.events.since', { session_id: 'sess-mock', last_seen: 0 })
+      assert.equal(replay.result.events.some(event => /\.changed$/.test(event.type)), false)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('closing the gateway stops following host changes', async () => {
+  const harness = await boot()
+  assert.equal(harness.host.changeListenerCount, 1, 'the gateway follows the host while it runs')
+  await harness.gateway.close()
+  await harness.facade.close()
+  assert.equal(harness.host.changeListenerCount, 0, 'no listener is left behind after close')
+})
+
+/**
+ * Start a long turn and wait until its chat stream is attached, so frames
+ * pushed into the mock host's follow queue reach the socket.
+ * @param {object} harness gateway harness.
+ * @param {object} socket open socket.
+ * @returns {Promise<object>} the session's follow queue.
+ */
+async function attachedTurn(harness, socket) {
+  await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+  await socket.call('session.create', { profile: 'default' })
+  const submitted = await socket.call('prompt.submit', { session_id: 'sess-mock', text: 'a long chat' })
+  assert.equal(submitted.result.status, 'streaming')
+  await socket.waitFor(frame => frame.params?.type === 'session.info' && frame.params.payload?.running === true)
+  const queue = harness.host.follow('sess-mock')
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    queue.push({ type: 'event', event: { type: 'session/title', seq: 1, time: Date.now(), data: { title: 'Compaction probe' } } })
+    if (socket.frames.some(frame => frame.params?.type === 'session.title')) break
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  assert.ok(socket.frames.some(frame => frame.params?.type === 'session.title'), 'the chat stream is attached')
+  return queue
+}
+
+test('a DSH compaction bracket shows and ends "Compacting context"', async () => {
+  const harness = await boot()
+  harness.host.setTurnDelay(4000)
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const queue = await attachedTurn(harness, socket)
+      queue.push({ type: 'event', event: { type: 'compaction/start', seq: 2, time: Date.now(), data: { compactionId: 'c-1', turn: 1 } } })
+      const started = await socket.waitFor(frame => frame.params?.type === 'status.update' && frame.params.payload?.kind === 'compacting')
+      assert.equal(started.params.session_id, 'sess-mock')
+      assert.equal(started.params.payload.text, 'Compacting context')
+      queue.push({ type: 'event', event: { type: 'compaction/end', seq: 3, time: Date.now(), data: { compactionId: 'c-1', turn: 1 } } })
+      const ended = await socket.waitFor(frame => frame.params?.type === 'status.update' && frame.params.payload?.kind === 'compacted')
+      assert.ok(ended.params.seq > started.params.seq)
+      // A committed compaction with no earlier failure has nothing to withdraw.
+      assert.equal(socket.frames.some(frame => frame.params?.type === 'notification.clear'), false)
+      assert.equal(socket.frames.some(frame => frame.params?.type === 'notification.show'), false)
+      // Both frames are in the replay ring, so a reattaching screen sees the pair.
+      const replay = (await socket.call('session.events.since', { session_id: 'sess-mock', last_seen: started.params.seq - 1 })).result
+      assert.deepEqual(replay.events.filter(event => event.type === 'status.update').map(event => event.payload.kind), ['compacting', 'compacted'])
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a failed compaction ends the label, shows a warning notice, and the next one clears it', async () => {
+  const harness = await boot()
+  harness.host.setTurnDelay(4000)
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const queue = await attachedTurn(harness, socket)
+      queue.push({ type: 'event', event: { type: 'compaction/start', seq: 2, time: Date.now(), data: { compactionId: 'c-1', turn: 1 } } })
+      queue.push({ type: 'event', event: { type: 'compaction/end', seq: 3, time: Date.now(), data: { compactionId: 'c-1', turn: 1, error: 'summary refused\ncaused by: provider timeout' } } })
+      const shown = await socket.waitFor(frame => frame.params?.type === 'notification.show')
+      // HermesHostNotices.show reads key/text/level/detail; no `kind:"ttl"`, so
+      // the notice stands until cleared and survives a replay.
+      assert.deepEqual(shown.params.payload, {
+        key: 'compaction.failed',
+        text: 'Context compaction failed: summary refused',
+        level: 'warn',
+        detail: 'summary refused\ncaused by: provider timeout',
+      })
+      const kinds = socket.frames.filter(frame => frame.params?.type === 'status.update').map(frame => frame.params.payload.kind)
+      assert.deepEqual(kinds, ['compacting', 'compacted'])
+      queue.push({ type: 'event', event: { type: 'compaction/start', seq: 4, time: Date.now(), data: { compactionId: 'c-2', turn: 1 } } })
+      queue.push({ type: 'event', event: { type: 'compaction/end', seq: 5, time: Date.now(), data: { compactionId: 'c-2', turn: 1 } } })
+      const cleared = await socket.waitFor(frame => frame.params?.type === 'notification.clear')
+      assert.deepEqual(cleared.params.payload, { key: 'compaction.failed' })
+      assert.equal(cleared.params.session_id, 'sess-mock')
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('setup.status reports the provider DSH can route', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      const configured = await socket.call('setup.status', { profile: 'default' })
+      assert.equal(configured.error, undefined)
+      assert.deepEqual(configured.result, { provider_configured: true })
+
+      // A fresh host: every provider lists no models until its key resolves.
+      harness.host.models = async () => ({ default: { provider: 'deepseek-account', model: '' }, routableProviders: [], groups: [], failures: [] })
+      const missing = await socket.call('setup.status', { profile: 'default' })
+      assert.deepEqual(missing.result, { provider_configured: false })
+
+      // A provider whose listing failed may still have a key: unknown, no field.
+      harness.host.models = async () => ({ routableProviders: [], groups: [], failures: [{ id: 'openai', name: 'OpenAI', message: 'timeout' }] })
+      assert.deepEqual((await socket.call('setup.status', { profile: 'default' })).result, {})
+
+      // An unreadable catalog is unknown too.
+      harness.host.models = async () => ({})
+      assert.deepEqual((await socket.call('setup.status', { profile: 'default' })).result, {})
+
+      const other = await socket.call('setup.status', { profile: 'work' })
+      assert.equal(other.error.code, 4001)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('setupStatusOf prefers routableProviders and falls back to non-empty groups', () => {
+  assert.deepEqual(setupStatusOf({ routableProviders: ['deepseek-account'], groups: [] }), { provider_configured: true })
+  assert.deepEqual(setupStatusOf({ groups: [{ id: 'a', models: [] }], failures: [] }), { provider_configured: false })
+  assert.deepEqual(setupStatusOf({ groups: [{ id: 'a', models: [{ id: 'm' }] }] }), { provider_configured: true })
+  assert.deepEqual(setupStatusOf(undefined), {})
+  assert.deepEqual(setupStatusOf(null), {})
+})
+
+test('session.compress runs DSH /compact, brackets it with compacting/compacted, and maps the result', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const forwarded = []
+    let answer = { commandId: 'cmd-1', result: { kind: 'success', text: 'Compacted 12 history items (~4800 tokens).' } }
+    harness.host.executeCommand = async input => { forwarded.push(input); return answer }
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const reply = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'default' })
+      assert.equal(reply.error, undefined)
+      assert.deepEqual(reply.result, {
+        status: 'compressed',
+        removed: 12,
+        summary: { headline: 'Compacted 12 history items', token_line: '~4800 tokens condensed' },
+      })
+      assert.deepEqual(forwarded, [{ sessionId: 'sess-mock', line: '/compact' }])
+      const kinds = socket.frames
+        .filter(frame => frame.params?.type === 'status.update' && frame.params.session_id === 'sess-mock')
+        .map(frame => frame.params.payload.kind)
+      assert.deepEqual(kinds, ['compacting', 'compacted'])
+
+      // DSH's busy refusal (a turn or another compaction running) is shown as is.
+      answer = { commandId: 'cmd-2', result: { kind: 'error', text: 'Compaction is unavailable because this process has an active compaction, or the agent is not idle.' } }
+      const busy = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'default' })
+      assert.equal(busy.result.status, 'aborted')
+      assert.match(busy.result.message, /not idle/)
+
+      // A focus topic is refused, and nothing is run for it.
+      const focused = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'default', focus_topic: 'the API' })
+      assert.equal(focused.result.status, 'aborted')
+      assert.equal(forwarded.length, 2)
+
+      const other = await socket.call('session.compress', { session_id: 'sess-mock', profile: 'work' })
+      assert.equal(other.error.code, 4001)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('compressReplyOf maps every DSH /compact outcome', () => {
+  assert.deepEqual(compressReplyOf({ result: { kind: 'success', text: 'Compacted 1 history items (~90 tokens).' } }), {
+    status: 'compressed', removed: 1, summary: { headline: 'Compacted 1 history item', token_line: '~90 tokens condensed' },
+  })
+  assert.deepEqual(compressReplyOf({ result: { kind: 'success', text: 'No compactable history yet.' } }), {
+    status: 'compressed', removed: 0, message: 'No compactable history yet.',
+  })
+  // A success line in an unknown wording still compacted: reload, no removed count.
+  assert.deepEqual(compressReplyOf({ result: { kind: 'success', text: 'Condensed the history.' } }), {
+    status: 'compressed', summary: { headline: 'Condensed the history.' },
+  })
+  assert.deepEqual(compressReplyOf({ result: { kind: 'error', text: '' } }), { status: 'aborted', message: 'Compaction was refused.' })
+})
+
+test('session.compress and command.dispatch reach DSH under a promoted draft id', async () => {
+  const harness = await boot()
+  harness.host.setTurnDelay(5)
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const forwarded = []
+    harness.host.executeCommand = async input => {
+      forwarded.push(input)
+      return { commandId: 'cmd-1', result: { kind: 'success', text: 'Compacted 3 history items (~200 tokens).' } }
+    }
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const draftId = (await socket.call('session.create', { profile: 'default' })).result.session_id
+      // Before its first prompt the draft has no DSH session and no history.
+      const empty = await socket.call('session.compress', { session_id: draftId, profile: 'default' })
+      assert.deepEqual(empty.result, { status: 'compressed', removed: 0, message: 'No compactable history yet.' })
+      assert.equal(forwarded.length, 0)
+
+      await socket.call('prompt.submit', { session_id: draftId, text: 'promote me' })
+      await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      const compressed = await socket.call('session.compress', { session_id: draftId, profile: 'default' })
+      assert.equal(compressed.result.removed, 3)
+      await socket.call('command.dispatch', { name: 'goal', arg: '', session_id: draftId })
+      assert.equal(forwarded.length, 2)
+      for (const call of forwarded) {
+        assert.notEqual(call.sessionId, draftId, 'DSH is addressed by the promoted id')
+        assert.doesNotMatch(call.sessionId, /^dsh-draft-/)
+      }
+      // The phone still hears about it under the id it holds.
+      assert.ok(socket.frames.some(frame => frame.params?.type === 'status.update' && frame.params.session_id === draftId && frame.params.payload.kind === 'compacted'))
     } finally {
       socket.ws.close()
     }

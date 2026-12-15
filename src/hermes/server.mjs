@@ -22,10 +22,12 @@ import { createBackend } from './backend.mjs'
 import { createFileRoutes } from './files.mjs'
 import { createPathFence } from './fence.mjs'
 import {
-  branches, commitContext, commitRepo, fileDiff, findGitRoot, GitRefusal, pushRepo,
-  repoStatus, revertFile, revParse, reviewDiff, reviewList, stageFile, switchBranch, unstageFile,
+  branches, commitContext, commitRepo, createPullRequest, fileDiff, findGitRoot, ghAuthStatus, GitRefusal,
+  pushRepo, redactGhText, repoStatus, revertFile, revParse, reviewDiff, reviewList, shipInfo, stageFile,
+  switchBranch, unstageFile,
 } from './git.mjs'
 import { createEventHub, publishSessionsChanged } from './events.mjs'
+import { createChangeBroadcaster } from './changes.mjs'
 import { createMethods } from './methods.mjs'
 import { decodeUpload, sanitizeUploadName } from './uploads.mjs'
 import {
@@ -235,6 +237,9 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     ...(Number.isSafeInteger(turnRetain) && turnRetain > 0 ? { turnRetain } : {}),
   })
   const connections = new Set()
+  // cron.changed / projects.changed / skills.changed from DSH's own signals
+  // (see changes.mjs); a host without onChange simply sends none of them.
+  const changes = createChangeBroadcaster({ hub, host, logger })
 
   /**
    * Sockets that advertised `client.capabilities {server_requests:true}`.
@@ -1406,6 +1411,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       path === '/api/git/review/revert' ||
       path === '/api/git/review/commit' ||
       path === '/api/git/review/push' ||
+      path === '/api/git/review/create-pr' ||
       path === '/api/git/branch/switch'
     )
     if (gitWrite) {
@@ -1442,20 +1448,49 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
           sendJson(res, 200, await pushRepo(root, gitGuard))
           return
         }
+        if (path === '/api/git/review/create-pr') {
+          // Pushes the branch, then `gh pr create --fill`; see createPullRequest.
+          sendJson(res, 200, await createPullRequest(root, gitGuard))
+          return
+        }
         sendJson(res, 200, await switchBranch(root, body.branch, gitGuard))
         return
       } catch (error) {
         if (error instanceof GitRefusal) { sendJson(res, error.status, { detail: error.detail }); return }
-        logger.warn?.('hermes-gateway: git write failed: ' + String(error?.message ?? error))
+        logger.warn?.('hermes-gateway: git write failed: ' + redactGhText(String(error?.message ?? error)))
         sendJson(res, 400, { detail: 'git write failed' })
         return
       }
     }
-    // Writes and the gh-backed routes are refused with a reason; the Git menu
-    // stays read-only until the write guard is reviewed.
+    // The gh-backed reads. ship-info answers `{ghReady, pr}` for the named
+    // repository, fenced like the other Git reads; Hermex treats any failure as
+    // "gh not ready" (HermesGitClient.swift:396-404), so an unexpected error
+    // answers that instead of a 400. gh-auth takes an optional `path`; without
+    // one it reports the host's gh against github.com.
+    if (method === 'GET' && path === '/api/git/review/ship-info') {
+      const scope = await gitScope(url.searchParams.get('path'))
+      if (scope.status !== undefined) { sendJson(res, scope.status, { detail: scope.detail }); return }
+      if (scope.root === undefined) { sendJson(res, 200, { ghReady: false, pr: null }); return }
+      try {
+        sendJson(res, 200, await shipInfo(scope.root))
+      } catch (error) {
+        logger.warn?.('hermes-gateway: ship-info failed: ' + redactGhText(String(error?.message ?? error)))
+        sendJson(res, 200, { ghReady: false, pr: null })
+      }
+      return
+    }
+    if (method === 'GET' && path === '/api/git/gh-auth') {
+      let root
+      if (url.searchParams.has('path')) {
+        const scope = await gitScope(url.searchParams.get('path'))
+        if (scope.status !== undefined) { sendJson(res, scope.status, { detail: scope.detail }); return }
+        root = scope.root
+      }
+      sendJson(res, 200, await ghAuthStatus(root))
+      return
+    }
+    // Everything else under /api/git/ is refused with a reason.
     if (path.startsWith('/api/git/')) {
-      if (path === '/api/git/review/ship-info') { sendJson(res, 200, { pr: null }); return }
-      if (path === '/api/git/gh-auth') { sendJson(res, 200, { available: false, authenticated: false }); return }
       if (path === '/api/git/worktrees') { sendJson(res, 200, { worktrees: [] }); return }
       sendJson(res, 400, { detail: 'Git writes are not supported by this DeepSeek Harness host yet' })
       return
@@ -1728,6 +1763,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      */
     close() {
       runner.dispose()
+      changes.dispose()
       for (const connection of connections) {
         try { connection.close(1001, 'server stopping') } catch { /* already gone */ }
       }

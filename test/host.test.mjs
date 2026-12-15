@@ -95,7 +95,15 @@ function build(existingWorkspaces = {}, options = {}) {
         if (request.method === 'run') return { id: request.args?.request?.id, status: 'active' }
         if (request.method === 'history') return { id: request.args?.request?.id, records: [] }
       }
-      if (request.method === 'modelCatalog') return options.catalog ?? defaultCatalog()
+      if (request.method === 'modelCatalog') {
+        if (options.catalogAt === 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
+        return options.catalog ?? defaultCatalog()
+      }
+      if (request.namespace === 'models' && request.method === 'catalog') {
+        // DSH 0.3 serves the catalog here; a 0.2 host has no `models` namespace.
+        if (options.catalogAt !== 'models') throw Object.assign(new Error('no active Remote method exports this endpoint'), { code: 'remote/not-found' })
+        return options.catalog ?? defaultCatalog()
+      }
       if (request.namespace === 'speech' && request.method === 'transcribe') {
         // A fake speech Remote: the shape of failure is what the listener maps,
         // so the test picks it with `speech`.
@@ -1159,4 +1167,146 @@ test('a broken bundle reply is an error, never an empty bundle list', async () =
   const { host } = build({}, { plugins: 'not-a-list' })
   await assert.rejects(() => host.plugins.listBundles(), /no bundle list/)
   await assert.rejects(() => host.plugins.available())
+})
+
+/**
+ * A host whose cordis events and workspace/follow stream the test drives.
+ * @returns {object} harness.
+ */
+function buildChanges() {
+  const handlers = new Map()
+  const streams = []
+  let baselineItems = [{ workspaceId: 'ws-1', path: '/w/one', title: 'One', sessionIds: ['s1'] }]
+  const gateway = {
+    async invoke() { return {} },
+    stream(request) {
+      if (request.namespace !== 'workspace' || request.method !== 'follow') {
+        return Promise.resolve((async function* empty() {})())
+      }
+      const queue = []
+      let wake
+      let ended = false
+      const channel = {
+        push(frame) { queue.push(frame); wake?.() },
+        end() { ended = true; wake?.() },
+      }
+      streams.push(channel)
+      request.signal?.addEventListener('abort', () => channel.end(), { once: true })
+      queue.push({ type: 'baseline', value: { items: baselineItems, archivedSessionIds: [], pinnedSessionIds: [] } })
+      return Promise.resolve((async function* frames() {
+        while (true) {
+          if (queue.length > 0) { yield queue.shift(); continue }
+          if (ended) return
+          await new Promise(resolve => { wake = resolve })
+          wake = undefined
+        }
+      })())
+    },
+  }
+  const ctx = {
+    typertGateway: gateway,
+    connection: { createPeer: () => ({ principal: 'owner' }) },
+    on(event, handler) {
+      handlers.set(event, handler)
+      return () => handlers.delete(event)
+    },
+  }
+  const host = createDshHost({ ctx, logger: { info() {}, warn() {} } })
+  return {
+    host,
+    handlers,
+    streams,
+    setBaseline(items) { baselineItems = items },
+  }
+}
+
+/**
+ * Let queued stream frames and microtasks run.
+ * @returns {Promise<void>} resolves after a tick.
+ */
+const settle = () => new Promise(resolve => setTimeout(resolve, 20))
+
+test('onChange follows schedule/changed, skills/change and workspace increments', async () => {
+  const harness = buildChanges()
+  assert.equal(harness.handlers.has('schedule/changed') || harness.handlers.has('skills/change'), false,
+    'nothing is attached before anyone listens')
+  assert.equal(harness.streams.length, 0)
+
+  const kinds = []
+  const stop = harness.host.onChange(kind => kinds.push(kind))
+  await settle()
+  assert.ok(harness.handlers.has('schedule/changed'))
+  assert.ok(harness.handlers.has('skills/change'))
+  assert.equal(harness.streams.length, 1, 'one workspace/follow stream is held open')
+  assert.deepEqual(kinds, [], 'the first baseline is not a change')
+
+  harness.handlers.get('schedule/changed')()
+  harness.handlers.get('skills/change')()
+  assert.deepEqual(kinds, ['cron', 'skills'])
+
+  // Lane-shaping increments announce projects; pin/archive sets do not.
+  const stream = harness.streams[0]
+  stream.push({ type: 'upsert', workspace: { workspaceId: 'ws-1', path: '/w/one', title: 'One', sessionIds: ['s1', 's2'] } })
+  stream.push({ type: 'pinned', pinnedSessionIds: ['s1'] })
+  stream.push({ type: 'archived', archivedSessionIds: ['s2'] })
+  stream.push({ type: 'order', workspaceIds: ['ws-1'] })
+  stream.push({ type: 'remove', workspaceId: 'ws-1' })
+  await settle()
+  assert.deepEqual(kinds, ['cron', 'skills', 'projects', 'projects', 'projects'])
+
+  stop()
+  assert.equal(harness.handlers.has('schedule/changed') || harness.handlers.has('skills/change'), false,
+    'the last listener releases the DSH events')
+  await settle()
+  harness.host.dispose()
+})
+
+test('a workspace increment invalidates the cached baseline projects.tree reads', async () => {
+  const harness = buildChanges()
+  const before = await harness.host.workspaces()
+  assert.deepEqual(before.workspaces.map(row => row.name), ['One'])
+  const kinds = []
+  harness.host.onChange(kind => kinds.push(kind))
+  await settle()
+  // DSH renamed the workspace: without invalidation the 5 s cache would hand
+  // the phone's re-read the old label right after projects.changed.
+  const follower = harness.streams.at(-1)
+  harness.setBaseline([{ workspaceId: 'ws-1', path: '/w/one', title: 'Renamed', sessionIds: ['s1'] }])
+  follower.push({ type: 'upsert', workspace: { workspaceId: 'ws-1', path: '/w/one', title: 'Renamed', sessionIds: ['s1'] } })
+  await settle()
+  assert.deepEqual(kinds, ['projects'])
+  const after = await harness.host.workspaces()
+  assert.deepEqual(after.workspaces.map(row => row.name), ['Renamed'])
+  harness.host.dispose()
+})
+
+test('a dropped workspace stream reopens and announces the fresh baseline', async () => {
+  const harness = buildChanges()
+  const kinds = []
+  harness.host.onChange(kind => kinds.push(kind))
+  await settle()
+  harness.streams[0].end()
+  // The follower waits about a second before reopening.
+  const deadline = Date.now() + 3000
+  while (harness.streams.length < 2 && Date.now() < deadline) await settle()
+  assert.equal(harness.streams.length, 2, 'the stream is reopened')
+  await settle()
+  assert.deepEqual(kinds, ['projects'], 'changes missed in the gap are announced once')
+  harness.host.dispose()
+  assert.equal(harness.handlers.has('schedule/changed') || harness.handlers.has('skills/change'), false,
+    'dispose releases the DSH events')
+})
+
+test('the model catalog is read from DSH 0.3 models/catalog, falling back to session/modelCatalog', async () => {
+  // DSH 0.3 moved the catalog to the settings controller's `models` namespace.
+  const current = build({}, { catalog: twoProviderCatalog(), catalogAt: 'models' })
+  const fromModels = await current.host.models()
+  assert.deepEqual(fromModels.groups.map(group => group.id), twoProviderCatalog().groups.map(group => group.id))
+  assert.equal(current.calls.some(entry => entry.method === 'modelCatalog'), false, 'the old address is not asked when the new one answers')
+
+  // A 0.2 host has no `models` namespace: the old address still serves it.
+  const legacy = build({}, { catalog: twoProviderCatalog() })
+  const fromSession = await legacy.host.models()
+  assert.deepEqual(fromSession.groups.map(group => group.id), twoProviderCatalog().groups.map(group => group.id))
+  assert.ok(legacy.calls.some(entry => entry.namespace === 'models' && entry.method === 'catalog'), 'the new address is tried first')
 })
