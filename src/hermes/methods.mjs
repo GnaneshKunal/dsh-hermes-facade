@@ -14,7 +14,9 @@ import { statSync } from 'node:fs'
 import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import { basename, join, sep } from 'node:path'
 
+import { approvalInfoOf, ASK_PRESET, AUTO_PRESET, FULL_ACCESS_PRESET, presetForMode, readPreset } from './approvals.mjs'
 import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
+import { infoPayload } from './turn.mjs'
 import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
 import { BOT_CHAT_TITLE, createProfileMethods } from './profiles.mjs'
@@ -243,6 +245,170 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
   /** Cached catalog/reasoning defaults for chats that have no DSH session yet. */
   let defaultsCache
 
+  /** Tail of the permission work per chat, so a switch and a first prompt cannot interleave. */
+  const permissionTails = new Map()
+
+  /**
+   * Run permission work for a chat after the work already queued for it.
+   * @param {string} sessionId client or DSH id.
+   * @param {() => Promise<any>} work work.
+   * @returns {Promise<any>} its result.
+   */
+  async function withPermissionLock(sessionId, work) {
+    const key = sessions.ownerOf(sessionId)?.id ?? sessionId
+    const run = (permissionTails.get(key) ?? Promise.resolve()).then(work)
+    const tail = run.catch(() => {})
+    permissionTails.set(key, tail)
+    try {
+      return await run
+    } finally {
+      if (permissionTails.get(key) === tail) permissionTails.delete(key)
+    }
+  }
+
+  /**
+   * The permission a chat picked before it had a DSH session, until it is applied.
+   * @param {string} sessionId client or DSH id.
+   * @returns {string|undefined} preset.
+   */
+  function pendingPreset(sessionId) {
+    const preset = sessions.ownerOf(sessionId)?.permission
+    return typeof preset === 'string' && preset.length > 0 ? preset : undefined
+  }
+
+  /**
+   * Replace or clear a chat's pending permission.
+   * @param {string} sessionId client or DSH id.
+   * @param {string} [preset] preset; none clears it.
+   * @returns {void}
+   */
+  function setPendingPreset(sessionId, preset) {
+    const owner = sessions.ownerOf(sessionId)
+    if (owner !== undefined && owner.permission !== preset) sessions.update(owner.id, { permission: preset })
+  }
+
+  /**
+   * Whether a chat has no DSH session yet.
+   * @param {string} sessionId client id.
+   * @returns {boolean} unpromoted.
+   */
+  function isUnpromoted(sessionId) {
+    return sessions.isDraft(sessionId) && sessions.resolve(sessionId) === sessionId
+  }
+
+  /**
+   * Apply a pending permission before anything runs in the new session.
+   *
+   * It is cleared only once the host confirms it. Until then each prompt fails
+   * here rather than running under another mode than the phone shows; picking
+   * a different mode replaces it.
+   * @param {string} sessionId client id of a promoted chat.
+   * @returns {Promise<void>} resolves when nothing is pending.
+   */
+  async function applyPendingPreset(sessionId) {
+    await withPermissionLock(sessionId, async () => {
+      const preset = pendingPreset(sessionId)
+      if (preset === undefined) return
+      try {
+        await host.setSessionPermission(sessions.resolve(sessionId), preset)
+      } catch (error) {
+        throw rpcError(-32000, 'The approval mode chosen for this chat could not be applied, so nothing was sent: ' +
+          String(error?.message ?? error) + '. Choose another mode and try again.')
+      }
+      setPendingPreset(sessionId)
+    })
+  }
+
+  /**
+   * Push a chat's current approval state to the screens that have it open.
+   *
+   * The config.set reply alone is not enough: Hermex changes only the control
+   * it wrote, so after YOLO → Manual its YOLO switch would stay on. `running`
+   * is left out because the switch says nothing about the turn; the rest of
+   * the info has to be there, since the client clears a missing effort.
+   * @param {string} sessionId client or DSH id.
+   * @returns {Promise<void>} resolves once published.
+   */
+  async function publishApprovals(sessionId) {
+    const owner = sessions.ownerOf(sessionId)
+    const backendId = sessions.resolve(sessionId)
+    let info
+    if (owner !== undefined && isUnpromoted(owner.id)) {
+      const { running, ...rest } = draftInfo(owner, await defaultState())
+      info = rest
+    } else {
+      info = await infoPayload(backend, backendId, host)
+      const pending = pendingPreset(sessionId)
+      if (pending !== undefined) Object.assign(info, approvalInfoOf(pending))
+    }
+    for (const id of new Set([sessionId, backendId, ...(owner === undefined ? [] : [owner.id])])) {
+      hub.publish('session.info', { ...info, session_id: id }, id)
+    }
+  }
+
+  /**
+   * Switch one chat to a preset, or remember it for a chat with no session yet.
+   * Runs under the chat's permission lock.
+   * @param {string} sessionId client or DSH id.
+   * @param {string} preset preset.
+   * @returns {Promise<void>} resolves once confirmed (or remembered).
+   */
+  async function switchPreset(sessionId, preset) {
+    const draft = isUnpromoted(sessionId)
+    if (typeof host?.setSessionPermission !== 'function') {
+      throw rpcError(-32000, 'Approval modes are not available on this host')
+    }
+    // A live switch is confirmed by the host itself. Auto review may not be
+    // loaded, and a draft's choice is only tried later, so those are checked
+    // against what the host offers first.
+    if (draft || preset === AUTO_PRESET) {
+      let catalog
+      try {
+        catalog = await host.permissionCatalog()
+      } catch (error) {
+        throw rpcError(-32000, 'The host\'s approval modes could not be read: ' + String(error?.message ?? error))
+      }
+      if (!catalog.presets.includes(preset)) {
+        throw rpcError(-32000, preset === AUTO_PRESET
+          ? 'Smart needs DeepSeek Harness\'s Auto review, which is not enabled on this host'
+          : 'This host has no ' + preset + ' permission preset')
+      }
+    }
+    if (draft) {
+      setPendingPreset(sessionId, preset)
+    } else {
+      try {
+        await host.setSessionPermission(sessions.resolve(sessionId), preset)
+      } catch (error) {
+        // The host may have switched without confirming: show what it reports.
+        await publishApprovals(sessionId)
+        throw rpcError(-32000, 'The approval mode could not be changed: ' + String(error?.message ?? error))
+      }
+      setPendingPreset(sessionId)
+    }
+    await publishApprovals(sessionId)
+  }
+
+  /**
+   * Turn one chat's YOLO on or off.
+   *
+   * Off goes to the preset new sessions get, or to the asking preset when that
+   * default is itself Full access or cannot be read. A chat that is not in
+   * Full access is left as it is, so Smart survives a redundant "off".
+   * @param {string} sessionId client or DSH id.
+   * @param {boolean} enabled wanted state.
+   * @returns {Promise<void>} resolves once confirmed (or remembered).
+   */
+  async function switchYolo(sessionId, enabled) {
+    if (enabled) return switchPreset(sessionId, FULL_ACCESS_PRESET)
+    let fallback
+    try { fallback = (await host?.permissionCatalog?.())?.defaultPreset } catch { /* unknown default */ }
+    const current = pendingPreset(sessionId)
+      ?? (isUnpromoted(sessionId) ? fallback : await readPreset(host, sessions.resolve(sessionId)))
+    if (current !== undefined && current !== FULL_ACCESS_PRESET) return undefined
+    return switchPreset(sessionId, fallback === undefined || fallback === FULL_ACCESS_PRESET ? ASK_PRESET : fallback)
+  }
+
   /**
    * Run one slash command through the host's command execution.
    * Shared by command.dispatch and slash.exec.
@@ -265,8 +431,22 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       if (translated.refusal !== undefined) throw rpcError(-32000, translated.refusal)
       line = translated.line
     }
+    // A command can start work (/goal does), so it waits for the chosen mode
+    // too. A typed /permission is itself the newer choice and replaces it.
+    const switchesPermission = name === 'permission' && argument.trim().length > 0
+    if (!switchesPermission && !isUnpromoted(sessionId)) await applyPendingPreset(sessionId)
     // DSH knows a promoted draft only by its promoted id.
-    const execution = await host.executeCommand({ sessionId: sessions.resolve(sessionId), line })
+    const execute = () => host.executeCommand({ sessionId: sessions.resolve(sessionId), line })
+    const execution = switchesPermission
+      ? await withPermissionLock(sessionId, async () => {
+        const reply = await execute()
+        if (reply?.result?.kind === 'success') {
+          setPendingPreset(sessionId)
+          await publishApprovals(sessionId)
+        }
+        return reply
+      })
+      : await execute()
     if (execution === undefined) throw rpcError(-32000, 'Unknown command: /' + name)
     const text = typeof execution.result?.text === 'string' ? execution.result.text : ''
     // A command the host refused is a refusal. Answering "exec" would show
@@ -302,6 +482,10 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       const effort = state.json?.effective_effort ?? state.json?.effort
       if (typeof effort === 'string' && effort.length > 0) session.reasoning_effort = effort
     } catch { /* the effort is advisory */ }
+    // A choice still waiting for the first prompt is the mode that prompt runs
+    // under, so it is what the phone shows until then.
+    const preset = pendingPreset(sessionId) ?? await readPreset(host, backendId)
+    if (preset !== undefined) session.permission_preset = preset
     return session
   }
 
@@ -309,7 +493,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
    * The host's defaults for a chat that has no session yet: the catalog's
    * selected model and the effort a new session runs at, so the composer's chips
    * are populated instead of empty.
-   * @returns {Promise<{model?: string, provider?: string, effort?: string}>} defaults.
+   * @returns {Promise<{model?: string, provider?: string, effort?: string, permission?: string}>} defaults.
    */
   async function defaultState() {
     if (defaultsCache !== undefined && Date.now() - defaultsCache.at < 5000) return defaultsCache.value
@@ -328,6 +512,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       const effort = reasoning.json?.effective_effort ?? reasoning.json?.effort
       if (typeof effort === 'string' && effort.length > 0) value.effort = effort
     } catch { /* the effort is advisory */ }
+    try {
+      value.permission = (await host?.permissionCatalog?.())?.defaultPreset
+    } catch { /* unknown, and shown as unknown */ }
     defaultsCache = { at: Date.now(), value }
     return value
   }
@@ -370,7 +557,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       ...(typeof model === 'string' && model.length > 0 ? { model } : {}),
       ...(typeof provider === 'string' && provider.length > 0 ? { provider } : {}),
       ...(typeof effort === 'string' && effort.length > 0 ? { reasoning_effort: effort } : {}),
-      yolo: false,
+      ...approvalInfoOf(draft.permission ?? defaults.permission),
       terminal_backend: TERMINAL_BACKEND,
     }
   }
@@ -691,7 +878,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
           parent: sessionId,
           message_count: 0,
           messages: [],
-          info: { session_id: created, running: false, session_key: created, yolo: false },
+          info: { session_id: created, running: false, session_key: created, ...approvalInfoOf(await readPreset(host, created)) },
         }
       }
       case 'session.workspace.move': {
@@ -742,6 +929,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         } catch (error) {
           throw rpcError(-32000, String(error?.message ?? error))
         }
+        await applyPendingPreset(sessionId)
         const accepted = await runner.start({ sessionId, text, images })
         bumpRevision(sessionId)
         return accepted
@@ -1017,17 +1205,32 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
             effort: String(applied.json?.effective_effort ?? value),
           }
         }
-        // Fast mode and yolo are not DSH settings. Echoing success used to make
-        // the phone display a state the host never stored; a key-level refusal
-        // keeps config.set itself available and lets those controls revert.
+        // Fast mode is not a DSH setting. Echoing success used to make the
+        // phone display a state the host never stored; a key-level refusal
+        // keeps config.set itself available and lets that control revert.
         if (key === 'fast') {
           throw rpcError(-32000, 'config.set fast is not supported by DeepSeek Harness')
         }
         if (key === 'yolo') {
-          throw rpcError(-32000, 'config.set yolo is not supported by DeepSeek Harness')
+          if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+          const enabled = ['on', '1', 'true'].includes(value)
+          if (!enabled && !['off', '0', 'false'].includes(value)) throw rpcError(-32602, 'yolo takes on or off')
+          await withPermissionLock(sessionId, () => switchYolo(sessionId, enabled))
+          return { ok: true, key, scope: 'session', value: enabled ? '1' : '0' }
         }
-        // personality and approvals.mode are Profile-wide host writes DSH has no
-        // equivalent for. A key-level error keeps this write failing without
+        if (key === 'approvals.mode') {
+          // Hermex calls this a Profile setting. Here it switches the chat it
+          // was tapped in and nothing else: DSH's default also governs desktop
+          // sessions, which a tap on the phone must not change.
+          const preset = presetForMode(value)
+          if (preset === undefined) throw rpcError(-32602, 'approvals.mode takes manual, smart or off')
+          if (sessionId.length === 0) {
+            throw rpcError(-32602, 'approvals.mode needs a session_id: it is set per chat on DeepSeek Harness')
+          }
+          await withPermissionLock(sessionId, () => switchPreset(sessionId, preset))
+          return { ok: true, key, scope: 'session', value, confirm_required: false, deferred: false }
+        }
+        // personality is a Profile-wide host write DSH has no equivalent for. A key-level error keeps this write failing without
         // marking config.set itself unavailable, which would disable the model,
         // effort and Fast controls on every chat of the connection.
         throw rpcError(-32000, 'config.set ' + key + ' is not supported by DeepSeek Harness')

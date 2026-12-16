@@ -530,6 +530,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     backend,
     hub,
     requestClient: requests.call,
+    host,
     resolveBackendSession: id => sessions.resolve(id),
     onSettled: id => bumpRevision(id),
     externalBusy: id => foreign?.isActive(id) === true,
@@ -545,7 +546,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       hub,
       runner,
       sessions,
-      infoOf: backendId => infoPayload(backend, backendId),
+      infoOf: backendId => infoPayload(backend, backendId, host),
       logger,
     })
     : undefined
