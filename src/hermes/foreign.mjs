@@ -641,5 +641,15 @@ export function createForeignTurns({
     for (const follower of [...followers.values()]) stop(follower)
   }
 
-  return { open, refresh, release, isActive, activeIds, interrupt, dispose, followers }
+  /**
+   * The id a socket knows a DSH session by: the one it opened last.
+   * @param {object} connection websocket connection.
+   * @param {string} backendId DSH session id.
+   * @returns {string|undefined} client id.
+   */
+  function heldId(connection, backendId) {
+    return (held.get(connection) ?? []).findLast(id => isBacked(id) && sessions.resolve(id) === backendId)
+  }
+
+  return { open, refresh, release, idsOf, heldId, isActive, activeIds, interrupt, dispose, followers }
 }

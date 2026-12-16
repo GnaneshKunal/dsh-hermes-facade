@@ -10,12 +10,10 @@
  * @module dsh-hermes-facade/src/hermes/turn
  */
 
+import { DEFAULT_INTERACTION_TIMEOUT_MS } from '../config.mjs'
 import { publishSessionsChanged } from './events.mjs'
 import { TERMINAL_BACKEND } from './protocol.mjs'
 import { usageOf } from './shapes.mjs'
-
-/** How long an approval or question may stay unanswered. */
-const REQUEST_TTL_MS = 10 * 60 * 1000
 
 /**
  * The notice key a failed compaction is shown under. One key per session, so
@@ -95,6 +93,8 @@ export async function infoPayload(backend, sessionId) {
  * @param {(sessionId: string) => void} [options.onSettled] called when a turn settles.
  * @param {(sessionId: string) => boolean} [options.externalBusy] whether a turn
  *   another client started is running on the session, so a prompt must wait.
+ * @param {(id: string) => string[]} [options.aliasesOf] other ids the same chat is open on.
+ * @param {number} [options.interactionTimeoutMs] how long a card waits; 0 never expires it.
  * @param {object} [options.logger] logger.
  * @param {() => number} [options.now] epoch seconds.
  * @returns {object} runner.
@@ -106,6 +106,8 @@ export function createTurnRunner({
   resolveBackendSession = id => id,
   onSettled,
   externalBusy = () => false,
+  aliasesOf = () => [],
+  interactionTimeoutMs = DEFAULT_INTERACTION_TIMEOUT_MS,
   logger = console,
   now = () => Math.floor(Date.now() / 1000),
 }) {
@@ -135,6 +137,38 @@ export function createTurnRunner({
    * @type {Map<string, number>}
    */
   const serials = new Map()
+
+  /**
+   * The id a session's turn runs under.
+   *
+   * A chat created here runs under its draft id, but a phone that reopens it
+   * from the list names the stored DSH id. Both are one conversation, so a
+   * prompt or a Stop sent under either must reach the same turn.
+   * @param {string} sessionId client id.
+   * @returns {string} the live turn's key, or the id itself when none runs.
+   */
+  function keyOf(sessionId) {
+    if (active.has(sessionId) || starting.has(sessionId)) return sessionId
+    const backendId = resolveBackendSession(sessionId)
+    for (const key of new Set([...active.keys(), ...starting])) {
+      if (resolveBackendSession(key) === backendId) return key
+    }
+    return sessionId
+  }
+
+  /**
+   * Publish one frame of a runner turn under every id the chat is open on.
+   * @param {string} type event type.
+   * @param {object} payload payload.
+   * @param {string} sessionId the turn's key.
+   * @returns {void}
+   */
+  function emit(type, payload, sessionId) {
+    hub.publish(type, payload, sessionId)
+    for (const id of aliasesOf(sessionId)) {
+      hub.publish(type, payload.session_id === sessionId ? { ...payload, session_id: id } : payload, id)
+    }
+  }
 
   /**
    * Republish one DSH compaction bracket as the host's compaction vocabulary.
@@ -213,11 +247,12 @@ export function createTurnRunner({
    * @param {Array<object>} [input.images] image parts ({mediaType,data,name?}).
    * @returns {Promise<object>} prompt.submit reply.
    */
-  async function start({ sessionId, text, images = [] }) {
+  async function start({ sessionId: requestedId, text, images = [] }) {
     if ((typeof text !== 'string' || text.length === 0) && (!Array.isArray(images) || images.length === 0)) {
       throw new Error('text required')
     }
-    if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('session_id required')
+    if (typeof requestedId !== 'string' || requestedId.length === 0) throw new Error('session_id required')
+    const sessionId = keyOf(requestedId)
     if (active.has(sessionId) || starting.has(sessionId) || externalBusy(sessionId)) {
       // A turn another client started counts too: chat/start would follow that
       // turn's frames and end this prompt at its turn/end. `drain` starts the
@@ -230,7 +265,7 @@ export function createTurnRunner({
       const pending = queued.get(sessionId) ?? []
       pending.push({ text, images })
       queued.set(sessionId, pending)
-      return { status: 'queued', session_id: sessionId, turn_isolation: null }
+      return { status: 'queued', session_id: requestedId, turn_isolation: null }
     }
     starting.add(sessionId)
     serials.set(sessionId, (serials.get(sessionId) ?? 0) + 1)
@@ -255,11 +290,11 @@ export function createTurnRunner({
       // the tool, code and reasoning rows it was showing instead of a hole that
       // makes it rebuild from a transcript without them.
       hub.beginTurn?.(sessionId)
-      hub.publish('session.info', { ...info, running: true, turn_started_at: now() }, sessionId)
+      emit('session.info', { ...info, running: true, turn_started_at: now() }, sessionId)
       // The session list watches the live set, not this chat: tell it a turn
       // started so its row shows Working without waiting for its poll.
       publishSessionsChanged(hub)
-      hub.publish('message.start', { role: 'assistant' }, sessionId)
+      emit('message.start', { role: 'assistant' }, sessionId)
       void pump(sessionId, streamId, controller, info)
       // The client turns the reply's status into the send's outcome: only
       // "streaming" (this send started the turn) and "queued" (a turn was already
@@ -267,7 +302,7 @@ export function createTurnRunner({
       // back into the composer and shows an error, while the turn still runs.
       return {
         status: wasRunning ? 'queued' : 'streaming',
-        session_id: sessionId,
+        session_id: requestedId,
         turn_isolation: null,
       }
     } finally {
@@ -286,6 +321,28 @@ export function createTurnRunner({
     const toolNames = new Map()
     let text = ''
     let finished = false
+    /** Request ids this turn has already raised, open or answered. */
+    const raised = new Set()
+    const isLive = () => active.get(sessionId)?.controller === controller
+    /**
+     * Bring the phone's card of one kind in line with what the host holds now.
+     *
+     * Each facade frame states the host's current ask of that kind, or none.
+     * The answer is awaited outside the stream loop: waiting inside it would
+     * hide the very frames that say the ask was resolved elsewhere or that the
+     * turn ended, and leave the chat stuck on a card nobody can answer.
+     * @param {string} method approval or clarify.
+     * @param {object|null|undefined} pending the host's current ask.
+     * @param {string} requestId its id, or ''.
+     * @param {Function} raise card handler.
+     * @returns {void}
+     */
+    const syncCard = (method, pending, requestId, raise) => {
+      requestClient.retract?.(sessionId, method, requestId)
+      if (requestId.length === 0 || raised.has(requestId)) return
+      raised.add(requestId)
+      void raise(sessionId, pending, isLive)
+    }
     try {
       for await (const frame of backend.stream('/api/chat/stream', {
         query: { stream_id: streamId },
@@ -294,11 +351,11 @@ export function createTurnRunner({
         const data = jsonOf(frame.data)
         if (frame.event === 'token') {
           const delta = typeof data.text === 'string' ? data.text : ''
-          if (delta.length > 0) { text += delta; hub.publish('message.delta', { text: delta }, sessionId) }
+          if (delta.length > 0) { text += delta; emit('message.delta', { text: delta }, sessionId) }
         } else if (frame.event === 'reasoning') {
-          if (typeof data.text === 'string' && data.text.length > 0) hub.publish('reasoning.delta', { text: data.text }, sessionId)
+          if (typeof data.text === 'string' && data.text.length > 0) emit('reasoning.delta', { text: data.text }, sessionId)
         } else if (frame.event === 'interim_assistant') {
-          hub.publish('message.interim', {
+          emit('message.interim', {
             text: typeof data.text === 'string' ? data.text : '',
             already_streamed: data.already_streamed === true,
           }, sessionId)
@@ -306,14 +363,14 @@ export function createTurnRunner({
           const toolId = String(data.tid ?? '')
           const name = String(data.name ?? '')
           if (toolId.length > 0) toolNames.set(toolId, name)
-          hub.publish('tool.start', {
+          emit('tool.start', {
             name,
             args: data.args ?? {},
             ...(toolId.length > 0 ? { tool_id: toolId } : {}),
           }, sessionId)
         } else if (frame.event === 'tool_complete') {
           const toolId = String(data.tid ?? '')
-          hub.publish('tool.complete', {
+          emit('tool.complete', {
             name: toolNames.get(toolId) ?? '',
             ...(toolId.length > 0 ? { tool_id: toolId } : {}),
             result: typeof data.preview === 'string' ? data.preview : '',
@@ -321,21 +378,19 @@ export function createTurnRunner({
           }, sessionId)
         } else if (frame.event === 'title') {
           if (typeof data.title === 'string' && data.title.length > 0) {
-            hub.publish('session.title', { session_id: sessionId, title: data.title }, sessionId)
+            emit('session.title', { session_id: sessionId, title: data.title }, sessionId)
           }
         } else if (frame.event === 'compaction') {
-          publishCompaction(sessionId, data)
+          for (const id of [sessionId, ...aliasesOf(sessionId)]) publishCompaction(id, data)
         } else if (frame.event === 'usage') {
           // The facade's Legacy snapshot shape → the host's context-window
           // vocabulary, which is what the app's ring reads.
           const usage = usageOf(data)
-          if (Object.keys(usage).length > 0) hub.publish('session.usage', { usage }, sessionId)
+          if (Object.keys(usage).length > 0) emit('session.usage', { usage }, sessionId)
         } else if (frame.event === 'approval') {
-          if (data.pending === null || data.pending === undefined) requestClient.cancelSession?.(sessionId, 'resolved')
-          else await handleApproval(sessionId, data.pending)
+          syncCard('approval', data.pending, String(data.pending?.approval_id ?? ''), handleApproval)
         } else if (frame.event === 'clarify') {
-          if (data.pending === null || data.pending === undefined) requestClient.cancelSession?.(sessionId, 'resolved')
-          else await handleClarify(sessionId, data.pending)
+          syncCard('clarify', data.pending, String(data.pending?.clarify_id ?? ''), handleClarify)
         } else if (frame.event === 'done') {
           finished = true
           // The contract's literal is "complete"; the client renders anything
@@ -345,23 +400,23 @@ export function createTurnRunner({
           // fields the facade sent are mapped.
           const measured = data.usage !== null && typeof data.usage === 'object'
             && Object.keys(data.usage).length > 0
-          hub.publish('message.complete', {
+          emit('message.complete', {
             status: 'complete',
             text,
             ...(measured ? { usage: usageOf(data.usage) } : {}),
           }, sessionId)
-          hub.publish('session.info', { ...info, running: false }, sessionId)
+          emit('session.info', { ...info, running: false }, sessionId)
           break
         } else if (frame.event === 'error') {
           finished = true
           const message = typeof data.message === 'string' && data.message.length > 0 ? data.message : 'The turn failed.'
-          hub.publish('message.complete', { status: 'error', text: message }, sessionId)
-          hub.publish('session.info', { ...info, running: false }, sessionId)
+          emit('message.complete', { status: 'error', text: message }, sessionId)
+          emit('session.info', { ...info, running: false }, sessionId)
           break
         } else if (frame.event === 'cancel') {
           finished = true
-          hub.publish('message.complete', { status: 'interrupted', text }, sessionId)
-          hub.publish('session.info', { ...info, running: false }, sessionId)
+          emit('message.complete', { status: 'interrupted', text }, sessionId)
+          emit('session.info', { ...info, running: false }, sessionId)
           break
         } else if (frame.event === 'stream_end') {
           break
@@ -370,8 +425,8 @@ export function createTurnRunner({
     } catch (error) {
       if (controller.signal.aborted !== true) {
         logger.warn?.('hermes-gateway: turn stream failed: ' + String(error?.message ?? error))
-        hub.publish('message.complete', { status: 'error', text: String(error?.message ?? error) }, sessionId)
-        hub.publish('session.info', { ...info, running: false }, sessionId)
+        emit('message.complete', { status: 'error', text: String(error?.message ?? error) }, sessionId)
+        emit('session.info', { ...info, running: false }, sessionId)
         finished = true
       }
     } finally {
@@ -390,7 +445,7 @@ export function createTurnRunner({
       onSettled?.(sessionId)
       requestClient.cancelSession?.(sessionId, 'resolved')
       if (!finished) {
-        hub.publish('session.info', { ...info, running: false }, sessionId)
+        emit('session.info', { ...info, running: false }, sessionId)
       }
       // A prompt queued behind this turn starts now, on a single stream.
       const pending = queued.get(sessionId)
@@ -408,82 +463,89 @@ export function createTurnRunner({
 
   /**
    * Send an approval card as a reverse request and apply the client's choice.
+   *
+   * An answer the host did not take leaves its ask open, so the card is raised
+   * again; otherwise the turn would wait on a card no phone shows.
    * @param {string} sessionId session id.
-   * @param {object|undefined|null} pending facade pending payload.
+   * @param {object} pending facade pending payload.
+   * @param {() => boolean} isLive whether the turn that asked still runs.
    * @returns {Promise<void>} resolves once answered or withdrawn.
    */
-  async function handleApproval(sessionId, pending) {
-    if (pending === undefined || pending === null) return
-    const requestId = String(pending.approval_id ?? '')
-    if (requestId.length === 0) return
+  async function handleApproval(sessionId, pending, isLive) {
+    const requestId = String(pending.approval_id)
     const command = typeof pending.command === 'string' && pending.command.length > 0 ? pending.command : undefined
     const description = typeof pending.description === 'string' && pending.description.length > 0 ? pending.description : undefined
-    const result = await requestClient('approval', {
-      session_id: sessionId,
-      request_id: requestId,
-      ...(command === undefined ? {} : { command }),
-      ...(description === undefined ? {} : { description }),
-      ...(command === undefined ? {} : { tool_name: command, pattern_key: command }),
-      choices: ['once', 'session', 'always', 'deny'],
-      allow_permanent: true,
-      allow_session: true,
-      smart_denied: false,
-    }, { sessionId, timeoutMs: REQUEST_TTL_MS })
-    if (result === null || result === undefined) return
-    const choice = String(result.choice ?? 'deny')
-    try {
-      const answer = await backend.call('POST', '/api/approval/respond', {
-        body: { approval_id: requestId, choice, session_id: sessionId },
-      })
-      if (answer.status !== 200 || answer.json?.ok !== true) {
+    while (isLive()) {
+      const result = await requestClient('approval', {
+        session_id: sessionId,
+        request_id: requestId,
+        ...(command === undefined ? {} : { command }),
+        ...(description === undefined ? {} : { description }),
+        ...(command === undefined ? {} : { tool_name: command, pattern_key: command }),
+        choices: ['once', 'session', 'always', 'deny'],
+        allow_permanent: true,
+        allow_session: true,
+        smart_denied: false,
+      }, { sessionId, timeoutMs: interactionTimeoutMs })
+      if (result === null || result === undefined) return
+      const choice = String(result.choice ?? 'deny')
+      try {
+        const answer = await backend.call('POST', '/api/approval/respond', {
+          body: { approval_id: requestId, choice, session_id: sessionId },
+        })
+        // 409 means the ask is already over, so there is nothing to ask again.
+        if (answer.status === 409 || (answer.status === 200 && answer.json?.ok === true)) return
         logger.warn?.('hermes-gateway: approval answer refused: HTTP ' + answer.status)
+      } catch (error) {
+        logger.warn?.('hermes-gateway: approval answer failed: ' + String(error?.message ?? error))
       }
-    } catch (error) {
-      logger.warn?.('hermes-gateway: approval answer failed: ' + String(error?.message ?? error))
     }
   }
 
   /**
    * Send a clarification as a reverse request and apply the answer.
    * @param {string} sessionId session id.
-   * @param {object|undefined|null} pending facade pending payload.
+   * @param {object} pending facade pending payload.
+   * @param {() => boolean} isLive whether the turn that asked still runs.
    * @returns {Promise<void>} resolves once answered or withdrawn.
    */
-  async function handleClarify(sessionId, pending) {
-    if (pending === undefined || pending === null) return
-    const requestId = String(pending.clarify_id ?? '')
-    if (requestId.length === 0) return
+  async function handleClarify(sessionId, pending, isLive) {
+    const requestId = String(pending.clarify_id)
     const question = typeof pending.question === 'string' ? pending.question : ''
     const choices = Array.isArray(pending.choices_offered) ? pending.choices_offered.filter(value => typeof value === 'string') : []
-    const result = await requestClient('clarify', {
-      session_id: sessionId,
-      request_id: requestId,
-      question,
-      ...(choices.length > 0 ? { choices } : {}),
-      ...(pending.multi_select === true ? { multi_select: true } : {}),
-    }, { sessionId, timeoutMs: REQUEST_TTL_MS })
-    if (result === null || result === undefined) return
-    const response = String(result.answer ?? result.value ?? '')
-    try {
-      await backend.call('POST', '/api/clarify/respond', {
-        body: { clarify_id: requestId, response, session_id: sessionId },
-      })
-    } catch (error) {
-      logger.warn?.('hermes-gateway: clar answer failed: ' + String(error?.message ?? error))
+    while (isLive()) {
+      const result = await requestClient('clarify', {
+        session_id: sessionId,
+        request_id: requestId,
+        question,
+        ...(choices.length > 0 ? { choices } : {}),
+        ...(pending.multi_select === true ? { multi_select: true } : {}),
+      }, { sessionId, timeoutMs: interactionTimeoutMs })
+      if (result === null || result === undefined) return
+      const response = String(result.answer ?? result.value ?? '')
+      try {
+        const answer = await backend.call('POST', '/api/clarify/respond', {
+          body: { clarify_id: requestId, response, session_id: sessionId },
+        })
+        // 200 {ok:false} is the facade's "that question is already over".
+        if (answer.status === 200) return
+        logger.warn?.('hermes-gateway: clarify answer refused: HTTP ' + answer.status)
+      } catch (error) {
+        logger.warn?.('hermes-gateway: clarify answer failed: ' + String(error?.message ?? error))
+      }
     }
   }
 
   /**
    * Stop the running turn of a session.
-   * @param {string} sessionId session id.
+   * @param {string} requestedId client id.
    * @returns {Promise<object>} reply.
    */
-  async function interrupt(sessionId) {
+  async function interrupt(requestedId) {
+    const sessionId = keyOf(requestedId)
     // A stop withdraws prompts queued behind the running turn, as the host does.
     queued.delete(sessionId)
-    // Withdraw the cards before the abort: the pump may be parked inside an
-    // awaited reverse request, so aborting the stream alone would never reach
-    // its finally and the card would sit until the request's own TTL.
+    // Withdraw the cards first, so they go as "interrupted", not "resolved".
     requestClient.cancelSession?.(sessionId, 'interrupted')
     const entry = active.get(sessionId)
     if (entry === undefined) return { status: 'not_interrupted', interrupted: false }

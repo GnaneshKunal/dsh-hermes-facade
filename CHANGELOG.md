@@ -7,6 +7,9 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Added
 
+- **`interactionTimeoutMs`.** How long an unanswered approval or question waits for
+  the phone before the DSH web UI gets it. The default stays ten minutes; `0` keeps
+  the card until it is answered or its turn ends.
 - **Bots on the Hermes listener (Redde and Hermex).** `profiles.create`,
   `profiles.list` (every bot, with its Bot Chat as `canonical_session`),
   `profiles.describe`, `profiles.configure` (soul, description, model,
@@ -24,6 +27,16 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Fixed
 
+- **An approval resolved elsewhere no longer holds the chat (`:9121`).** The gateway
+  waited for the phone's answer inside the loop that reads the turn, so a card that
+  was cancelled or answered in another client kept the chat on "waiting", with new
+  prompts queued, until the ten-minute timer. The card now leaves with the ask and
+  the turn carries on. A card also comes back when the host refused its answer, and
+  stays open when one client fails to show it.
+- **A new chat reopened from the list while it runs (`:9121`).** Such a chat runs
+  under its draft id but reopens under its DSH id, which lost its open card and live
+  reply, made Stop do nothing and let a second prompt open a second stream. Both ids
+  now reach the same turn.
 - **Redde can chat on the Hermes listener (`:9121`).** Redde's "Hermes
   Dashboard" connection speaks the same contract as Hermex 2.x, with three
   differences that broke it. Hermex's own path is unchanged:

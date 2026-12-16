@@ -259,7 +259,10 @@ function buildInteractions(options = {}) {
       return () => handlers.delete(event)
     },
   }
-  const host = createDshHost({ ctx, logger: { info() {}, warn() {} } })
+  const host = createDshHost({
+    ctx, logger: { info() {}, warn() {} },
+    ...(options.interactionTimeoutMs === undefined ? {} : { interactionTimeoutMs: options.interactionTimeoutMs }),
+  })
   host.setClientPredicate(() => options.client !== false)
   const notices = []
   host.onInteraction(notice => notices.push(notice))
@@ -837,6 +840,21 @@ test('a timed-out clarification is retracted', async t => {
   assert.deepEqual(await answer, { answers: [] }, 'the GUI is asked after the phone card is withdrawn')
   assert.equal(host.pendingClarification('s1'), undefined)
   assert.ok(notices.some(notice => notice.kind === 'clarify-resolved' && notice.reason === 'timeout'))
+})
+
+test('interactionTimeoutMs 0 keeps an ask until it is answered or its turn is cancelled', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { host, ask, askQuestion } = buildInteractions({ interactionTimeoutMs: 0 })
+  const controller = new AbortController()
+  const outcome = ask({ agent: { id: 's1' }, toolName: 'bash', callId: 'call-1', signal: controller.signal })
+  const answer = askQuestion({ agent: { id: 's1' }, id: 'q-5', questions: [{ id: 'q-5', question: 'Well?' }] })
+  t.mock.timers.tick(24 * 3600 * 1000)
+  assert.equal(host.pendingApproval('s1').approval_id, 'call-1')
+  assert.equal(host.pendingClarification('s1').clarify_id, 'q-5')
+  controller.abort()
+  assert.equal(await outcome, 'cancelled')
+  host.respondClarification({ clarifyId: 'q-5', response: 'yes', sessionId: 's1' })
+  assert.deepEqual(await answer, { answers: [{ id: 'q-5', selected: ['yes'] }] })
 })
 
 test('sessionUsage maps token and context projections', async () => {

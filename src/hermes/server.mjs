@@ -17,6 +17,7 @@ import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, join, resolve, sep } from 'node:path'
 
+import { DEFAULT_INTERACTION_TIMEOUT_MS } from '../config.mjs'
 import { convertToWav, NO_CONVERTER_CODE, WAV_MIME_TYPES } from './audio.mjs'
 import { createBackend } from './backend.mjs'
 import { createFileRoutes } from './files.mjs'
@@ -282,7 +283,9 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      * @returns {void}
      */
     function emitCancel(entry, reason) {
-      hub.publish('request.cancel', { id: entry.id, method: entry.method, reason }, entry.sessionId)
+      for (const id of [entry.sessionId, ...aliasesOf(entry.sessionId)]) {
+        hub.publish('request.cancel', { id: entry.id, method: entry.method, reason }, id)
+      }
     }
 
     /**
@@ -308,14 +311,15 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      * @param {string} method approval or clarify.
      * @param {object} params params.
      * @param {object} [options] options.
+     * @param {string} [options.sessionId] owning session.
+     * @param {number} [options.timeoutMs] lifetime; 0 keeps it until settled.
      * @returns {Promise<object|null>} the answer, or null when withdrawn.
      */
     function call(method, params, options = {}) {
       const id = 'srv-' + (++counter) + '-' + randomUUID().slice(0, 8)
-      const frame = { jsonrpc: '2.0', id, method, params }
       let release
       const answer = new Promise(resolve => { release = resolve })
-      const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 10 * 60 * 1000
+      const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : DEFAULT_INTERACTION_TIMEOUT_MS
       const entry = {
         id,
         method,
@@ -325,10 +329,12 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         settled: false,
         resolve: release,
       }
-      entry.timer = setTimeout(() => {
-        if (settle(entry, null)) emitCancel(entry, 'timeout')
-      }, timeoutMs)
-      entry.timer.unref?.()
+      if (timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (settle(entry, null)) emitCancel(entry, 'timeout')
+        }, timeoutMs)
+        entry.timer.unref?.()
+      }
       pending.set(id, entry)
       open.set(id, entry)
       // The client answers an approval or a clarification by the id in its
@@ -344,6 +350,10 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       publishSessionsChanged(hub)
       for (const connection of connections) {
         if (!serverRequests.has(connection)) continue
+        // A chat reopened from the list knows itself by its DSH id, not by the
+        // draft id its turn runs under; address the card to the id it holds.
+        const heldId = foreign?.heldId(connection, sessions.resolve(entry.sessionId))
+        const frame = { jsonrpc: '2.0', id, method, params: paramsFor(entry, heldId ?? entry.sessionId) }
         try { connection.sendJson(frame) } catch { connections.delete(connection) }
       }
       return answer
@@ -383,21 +393,59 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     }
 
     /**
+     * Withdraw a session's cards of one kind that the host no longer holds.
+     * @param {string} sessionId session id.
+     * @param {string} method approval or clarify.
+     * @param {string} [keepId] request id the host still holds.
+     * @returns {void}
+     */
+    function retract(sessionId, method, keepId) {
+      for (const entry of [...open.values()]) {
+        if (entry.sessionId !== sessionId || entry.method !== method || entry.keys.includes(keepId)) continue
+        if (settle(entry, null)) emitCancel(entry, 'resolved')
+      }
+    }
+
+    /**
+     * A request's params, addressed to the id a client holds for the chat.
+     * @param {object} entry request entry.
+     * @param {string} sessionId client id.
+     * @returns {object} params.
+     */
+    function paramsFor(entry, sessionId) {
+      return entry.params?.session_id === undefined ? entry.params : { ...entry.params, session_id: sessionId }
+    }
+
+    /**
      * The session's unanswered requests, in the host's open_requests shape.
+     *
+     * A promoted draft and its DSH session are one chat: a phone that reopens it
+     * from the list asks by the DSH id for a card raised under the draft id.
      * @param {string} sessionId session id.
      * @returns {object[]} rows.
      */
     function openFor(sessionId) {
+      const backendId = sessions.resolve(sessionId)
       return [...open.values()]
-        .filter(entry => entry.sessionId === sessionId)
-        .map(entry => ({ id: entry.id, method: entry.method, params: entry.params }))
+        .filter(entry => sessions.resolve(entry.sessionId) === backendId)
+        .map(entry => ({ id: entry.id, method: entry.method, params: paramsFor(entry, sessionId) }))
     }
 
-    return { call, resolve, cancelSession, openFor, pending, open }
+    return { call, resolve, cancelSession, retract, openFor, pending, open }
   }
 
   const requests = createRequestManager()
   requests.call.cancelSession = (sessionId, reason) => requests.cancelSession(sessionId, reason)
+  requests.call.retract = requests.retract
+
+  /**
+   * The other ids open sockets hold for the chat a client id names.
+   * @param {string} sessionId client id.
+   * @returns {string[]} ids.
+   */
+  function aliasesOf(sessionId) {
+    return (foreign?.idsOf(sessions.resolve(sessionId)) ?? []).filter(id => id !== sessionId)
+  }
 
   const sessions = createSessionRegistry({ backend, dir: config.dir, logger })
   const bots = createBotStore({ dir: config.dir })
@@ -485,6 +533,8 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     resolveBackendSession: id => sessions.resolve(id),
     onSettled: id => bumpRevision(id),
     externalBusy: id => foreign?.isActive(id) === true,
+    aliasesOf,
+    interactionTimeoutMs: config.interactionTimeoutMs,
     logger,
   })
   // A prompt sent from the DSH web UI, the CLI or another phone runs on the
@@ -1794,8 +1844,10 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     // and withdraws it, exactly as the request.answer/approval.respond path does;
     // leaving the cancel frame out left the card to a timeout on the other side.
     if (typeof frame.method !== 'string') {
-      if (frame.id !== undefined && (frame.result !== undefined || frame.error !== undefined)) {
-        requests.resolve(String(frame.id), frame.result ?? null, 'resolved')
+      // An error is one client failing to show the card, not an answer: the host
+      // still waits, so the card stays open for another client or a reattach.
+      if (frame.id !== undefined && frame.result !== undefined && frame.result !== null) {
+        requests.resolve(String(frame.id), frame.result, 'resolved')
       }
       return
     }

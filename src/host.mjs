@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto'
 import { open, readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, join } from 'node:path'
+import { DEFAULT_INTERACTION_TIMEOUT_MS } from './config.mjs'
 
 /**
  * A host-local day key (`YYYY-MM-DD`), the calendar dsh-cost-meter writes.
@@ -51,8 +52,6 @@ async function packageDirs(root) {
   }
   return dirs
 }
-/** How long a pending interaction waits before it is released to the GUI. */
-const INTERACTION_TIMEOUT_MS = 10 * 60 * 1000
 
 /**
  * The one grant DeepSeek Harness's approval contract accepts
@@ -220,9 +219,10 @@ const PLUGIN_SERVICE_MISSING_CODES = new Set([
  * @param {object} options options.
  * @param {object} options.ctx cordis host context.
  * @param {{info: Function, warn: Function}} [options.logger] logger.
+ * @param {number} [options.interactionTimeoutMs] how long an ask waits for the phone; 0 never expires it.
  * @returns {object} host surface consumed by the HTTP layer.
  */
-export function createDshHost({ ctx, logger = console }) {
+export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DEFAULT_INTERACTION_TIMEOUT_MS }) {
   let costWarningLogged = false
   const gateway = ctx.typertGateway
   const connection = ctx.connection
@@ -554,13 +554,13 @@ export function createDshHost({ ctx, logger = console }) {
         notify({ kind: 'approval-resolved', sessionId, approvalId, reason })
         return true
       }
-      const timer = setTimeout(() => {
+      const timer = interactionTimeoutMs === 0 ? undefined : setTimeout(() => {
         // An unanswered ask expires: retract the card first, then hand the
         // question to the GUI, which is where an abandoned prompt belongs.
         if (!withdraw('timeout')) return
         resolve(next())
-      }, INTERACTION_TIMEOUT_MS)
-      if (typeof timer.unref === 'function') timer.unref()
+      }, interactionTimeoutMs)
+      timer?.unref?.()
       pendingApprovals.set(approvalId, {
         sessionId,
         toolName,
@@ -620,11 +620,11 @@ export function createDshHost({ ctx, logger = console }) {
         notify({ kind: 'clarify-resolved', sessionId, clarifyId, reason })
         return true
       }
-      const timer = setTimeout(() => {
+      const timer = interactionTimeoutMs === 0 ? undefined : setTimeout(() => {
         if (!withdraw('timeout')) return
         resolve(next())
-      }, INTERACTION_TIMEOUT_MS)
-      if (typeof timer.unref === 'function') timer.unref()
+      }, interactionTimeoutMs)
+      timer?.unref?.()
       pendingQuestions.set(clarifyId, {
         sessionId,
         ...(typeof first?.id === 'string' && first.id.length > 0 ? { questionId: first.id } : {}),

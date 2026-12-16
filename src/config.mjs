@@ -18,6 +18,12 @@ export const DEFAULT_BIND = '127.0.0.1'
 /** Default loopback port for the Hermes-protocol (gateway) listener. */
 export const DEFAULT_GATEWAY_PORT = 9121
 
+/** How long an unanswered approval or question waits before the GUI gets it. */
+export const DEFAULT_INTERACTION_TIMEOUT_MS = 10 * 60 * 1000
+
+/** The longest delay a Node timer holds; anything above it fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
 /**
  * Resolve the facade state directory.
  * @param {string} [override] explicit directory.
@@ -100,6 +106,12 @@ export function resolveConfig(raw = {}) {
     streamRetainMs: Number.isSafeInteger(raw.streamRetainMs) && raw.streamRetainMs >= 0
       ? raw.streamRetainMs
       : undefined,
+    // How long an approval or a question waits for the phone before it is handed
+    // to the GUI. 0 never hands it over: the card stays until it is answered or
+    // its turn ends.
+    interactionTimeoutMs: Number.isSafeInteger(raw.interactionTimeoutMs) && raw.interactionTimeoutMs >= 0
+      ? Math.min(raw.interactionTimeoutMs, MAX_TIMER_MS)
+      : DEFAULT_INTERACTION_TIMEOUT_MS,
     lanHost,
   }
 }

@@ -88,6 +88,15 @@ can reach it. iOS asks for Local Network permission the first time; allow it.
 If the HTTPS address hangs, use the plain-HTTP Tailscale IP: it skips MagicDNS
 and the TLS handshake entirely.
 
+## How long an approval waits
+
+An approval or question the phone does not answer within ten minutes is handed to
+the DSH web UI. If you only use the phone, set `interactionTimeoutMs: 0` in the
+plugin's config row: the card then stays on the phone until it is answered or its
+turn ends, and it is still there when the app is reopened. Any other value is the
+wait in milliseconds (at most about 24.8 days). A host restart ends the turn and
+its card either way.
+
 ## From a checkout
 
     git clone git@github.com:GnaneshKunal/dsh-hermes-facade.git
