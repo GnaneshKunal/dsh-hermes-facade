@@ -71,8 +71,11 @@ async function mount(ctx, config, logger) {
   logger.info?.('hermes-facade: expose it with  tailscale serve --bg --https=9443 http://' + address.host + ':' + address.port)
 
   if (facade.auth.generatedPassword) {
-    logger.info?.('hermes-facade: FIRST RUN password = ' + facade.auth.generatedPassword)
-    logger.info?.('hermes-facade: stored hashed at ' + facade.auth.passwordPath)
+    // DSH's plugin logger does not reach the terminal `dsh web` runs in, and
+    // this password is shown nowhere else, so it goes to stderr directly.
+    // Only its hash is kept: lost, it is replaced with `npm run set-password`.
+    process.stderr.write('hermes-facade: FIRST RUN password = ' + facade.auth.generatedPassword + '\n' +
+      'hermes-facade: stored hashed at ' + facade.auth.passwordPath + '; replace it with `npm run set-password`\n')
   }
 
   // The Hermes-protocol listener (Hermex 2.x hosts). It is a second port with its

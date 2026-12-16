@@ -38,12 +38,18 @@ Restart the host so the plugin loads:
 
     dsh web
 
-The first boot prints a generated password once:
+The first boot prints a generated password once, in the terminal `dsh web` runs in:
 
     hermes-facade: FIRST RUN password = xxxxxxxxxxxx
 
-It is stored hashed at ~/.dsh/hermes-facade/password.json (0600). To reset it,
-delete that file and restart.
+Only its hash is kept, at ~/.dsh/hermes-facade/password.json (0600), so it cannot be
+read back. To replace a lost one, from this repository (or the installed plugin's folder):
+
+    npm run set-password                        # a new random password, printed once
+    printf '%s' 'your-password' | npm run set-password -- --stdin   # one you pick
+
+The running facade takes the new password at the next sign-in, without a restart.
+Phones already signed in stay signed in.
 
 ## Expose it to the phone
 

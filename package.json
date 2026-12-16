@@ -48,6 +48,7 @@
     "index.js",
     "src",
     "scripts/standalone.mjs",
+    "scripts/set-password.mjs",
     "cordis.patch.yml",
     "README.md",
     "LICENSE",
@@ -57,7 +58,8 @@
     "check": "for f in index.js src/*.mjs src/hermes/*.mjs scripts/*.mjs test/*.mjs; do node --check \"$f\" || exit 1; done",
     "test": "node --test test/*.test.mjs",
     "logs": "tail -n 25 \"${DSH_HOME:-$HOME/.dsh}/hermes-facade/unknown-endpoints.log\" 2>/dev/null; echo '--- access (last 25) ---'; tail -n 25 \"${DSH_HOME:-$HOME/.dsh}/hermes-facade/access.log\" 2>/dev/null",
-    "standalone": "node scripts/standalone.mjs"
+    "standalone": "node scripts/standalone.mjs",
+    "set-password": "node scripts/set-password.mjs"
   },
   "dsh": {
     "manifestVersion": 1,

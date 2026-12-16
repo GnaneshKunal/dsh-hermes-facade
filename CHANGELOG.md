@@ -14,6 +14,11 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   also a full login, is now random per process and never written. Both old files
   are deleted on start, so **every phone, watch and browser must sign in again
   once**. Logout now ends a session on the server, on both listeners.
+- **The first-run password reaches the terminal, and a lost one can be replaced.** Under
+  DSH the `FIRST RUN password` line went to the plugin logger, which `dsh web` does not
+  print, so a new password was made and lost with nothing to sign in with. It is now
+  written to stderr. `npm run set-password` stores a new one (random and printed once,
+  or read from stdin), and the facade uses it from the next sign-in without a restart.
 
 ### Added
 
