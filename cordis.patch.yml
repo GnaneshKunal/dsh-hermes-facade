@@ -24,6 +24,9 @@
         # line per request (method/path/status/ms/client_gone) to access.log.
         # Unimplemented endpoints are always logged to unknown-endpoints.log.
         logRequests: true
+        # how long an unanswered approval or question waits for the phone before
+        # the DSH web UI gets it, in ms (default 600000). 0 never hands it over.
+        # interactionTimeoutMs: 0
         # Hermes-protocol listener (Hermex 2.x "Hermes" server kind): REST +
         # JSON-RPC over a WebSocket, on its own port. It translates to the webui
         # facade above over loopback. Serve it tailnet-only with:

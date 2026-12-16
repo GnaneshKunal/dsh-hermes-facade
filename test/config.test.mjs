@@ -27,3 +27,12 @@ test('streamRetainMs is preserved when non-negative and unset otherwise', () => 
   assert.equal(resolveConfig({ streamRetainMs: -1 }).streamRetainMs, undefined)
   assert.equal(resolveConfig({ streamRetainMs: 'soon' }).streamRetainMs, undefined)
 })
+
+test('interactionTimeoutMs defaults to ten minutes, keeps 0 and stays within a timer', () => {
+  assert.equal(resolveConfig({}).interactionTimeoutMs, 600_000)
+  assert.equal(resolveConfig({ interactionTimeoutMs: 0 }).interactionTimeoutMs, 0)
+  assert.equal(resolveConfig({ interactionTimeoutMs: 3_600_000 }).interactionTimeoutMs, 3_600_000)
+  assert.equal(resolveConfig({ interactionTimeoutMs: -1 }).interactionTimeoutMs, 600_000)
+  // A longer delay overflows Node's timer and would expire the card at once.
+  assert.equal(resolveConfig({ interactionTimeoutMs: 30 * 24 * 3600 * 1000 }).interactionTimeoutMs, 2 ** 31 - 1)
+})
