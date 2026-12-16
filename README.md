@@ -141,9 +141,17 @@ Both listeners share the password file, the cookie secret and the state director
 **Redde** (iOS, App Store) works on the same listener: add the server as a **Hermes Dashboard**
 with the `:9121` (or `:9444` serve) address and the facade password; the username is not checked.
 Chat, history, approvals and clarifications, slash commands and their completion, projects and
-the model picker's Make Default work. Redde's bots and groups (`profiles.create`, `groups.*`),
-gateway admin (MCP servers, logs, restart/update), Kanban, sudo/secret prompts and the screen
-(`display.*`) are not served.
+the model picker's Make Default work. Gateway admin (logs, restart/update), bot groups
+(`groups.*`), Kanban, sudo/secret prompts and the screen (`display.*`) are not served.
+
+**Bots** (Redde's and Hermex's Bots screens) are kept by the facade in
+`~/.dsh/hermes-facade/bots.json`: name, personality, description, model, avatar and the apps'
+look settings. A bot's chat is an ordinary DSH session; the facade gives it the bot's personality
+through a DSH system-prompt section that answers for that bot's chats only, and starts it on the
+bot's model. Per-bot tools, skills and MCP servers are not kept (every chat has the host's), and a
+personality changed in the middle of a chat reaches it but tends to lose to the chat's own history:
+Start Fresh for a clean one. Bot chats stay out of the apps' ordinary lists, but DSH's own web UI
+and the `:9120` listener list them as "Bot Chat".
 Expose the second one with `tailscale serve --bg --https=9444 http://127.0.0.1:9121`
 and add it in Hermex as its own server.
 

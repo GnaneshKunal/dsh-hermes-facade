@@ -585,6 +585,12 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
     async probeMcpServer(name) {
       return this.mcpState[name] === undefined ? { ok: false, tools: [], error: 'unknown server' } : { ok: true, tools: [{ name: 'search' }] }
     },
+    /** The bot-soul section the gateway registers: sessionId -> text. */
+    soulFor: undefined,
+    promptSection(textFor) {
+      this.soulFor = textFor
+      return () => { this.soulFor = undefined }
+    },
     /** Default-model writes, for the profiles.configure test. */
     defaultModelWrites: [],
     async setDefaultModel({ model, provider }) {

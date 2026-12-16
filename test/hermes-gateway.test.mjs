@@ -946,6 +946,116 @@ test('projects.project_sessions returns the project with its sessions in one lan
 
 // Redde-only methods: Make Default, slash commands, the slash completion and
 // a clarify answered by method call.
+test('bots: create, list, open the Bot Chat, edit, avatar, soul and delete, as Redde and Hermex do', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      // Hermex's creator sends clone_from/share_auth/no_skills; Redde no_alias.
+      const made = await socket.call('profiles.create', {
+        name: 'pelly', description: 'Knows a codeword.', soul: 'You are Pelly.', model: 'deepseek-v4-pro',
+        provider: 'deepseek-official', clone_from: 'default', share_auth: true, no_alias: true,
+      })
+      assert.equal(made.result.ok, true)
+      assert.equal(made.result.model_set, true)
+      assert.equal((await socket.call('profiles.create', { name: 'pelly' })).error.code, 4062)
+      assert.equal((await socket.call('profiles.create', { name: 'hermes' })).error.code, 4062)
+      const noModel = await socket.call('profiles.create', { name: 'quill', model: 'no-such-model' })
+      assert.equal(noModel.result.model_set, false)
+      assert.equal(noModel.result.mirrored.model_inherited, false)
+      assert.equal(made.result.mirrored.model_inherited, false)
+      const inherits = await socket.call('profiles.create', { name: 'plain' })
+      assert.equal(inherits.result.mirrored.model_inherited, true)
+      await api(harness.base, '/api/profiles/plain', { method: 'DELETE', cookie })
+
+      // Every row is a bot to the apps; the main profile stays first and active.
+      const listed = await socket.call('profiles.list', { include_sessions: true })
+      assert.deepEqual(listed.result.profiles.map(row => row.name), ['default', 'pelly', 'quill'])
+      assert.equal(listed.result.current, 'default')
+      const pellyRow = listed.result.profiles[1]
+      assert.equal(pellyRow.is_default, false)
+      assert.equal(pellyRow.model, 'deepseek-v4-pro')
+      assert.equal(pellyRow.has_avatar, false)
+      assert.equal(pellyRow.canonical_session, undefined)
+
+      // The look, revision-checked: a stale write is a conflict, not an overwrite.
+      const look = await socket.call('profiles.configure', {
+        name: 'pelly', ui_meta: { 'hermes-bots': { title: 'Pelly' } }, ui_meta_expected_revisions: { 'hermes-bots': 0 },
+      })
+      assert.equal(look.result.applied.ui_meta, true)
+      assert.equal(look.result.applied.ui_meta_revisions['hermes-bots'], 1)
+      const stale = await socket.call('profiles.configure', {
+        name: 'pelly', ui_meta: { 'hermes-bots': { title: 'Old' } }, ui_meta_expected_revisions: { 'hermes-bots': 0 },
+      })
+      assert.equal(stale.result.applied.ui_meta, false)
+      assert.deepEqual(stale.result.applied.ui_meta_conflicts, { 'hermes-bots': 1 })
+      const edit = await socket.call('profiles.configure', {
+        name: 'pelly', soul: 'You are Pelly. Codeword PELICAN.', description: 'Bird.', enabled_toolsets: ['web'],
+      })
+      assert.deepEqual(edit.result.applied, { soul: true, description: true, toolsets: false })
+      const described = await socket.call('profiles.describe', { name: 'pelly' })
+      assert.equal(described.result.name, 'pelly')
+      assert.equal(described.result.soul, 'You are Pelly. Codeword PELICAN.')
+      assert.deepEqual(described.result.model, { default: 'deepseek-v4-pro', provider: 'deepseek-official' })
+      assert.equal(described.result.display_name, 'Pelly')
+      assert.equal((await socket.call('profiles.describe', { name: 'nobody' })).error.code, 4001)
+      // Redde's messaging switch writes the main profile's ui_meta.
+      const main = await socket.call('profiles.configure', { name: 'default', ui_meta: { 'hermes-bots': {} }, ui_meta_expected_revisions: { 'hermes-bots': 0 } })
+      assert.equal(main.result.applied.ui_meta, true)
+
+      // Opening the bot: a hidden "Bot Chat" on its profile, found again by lookup.
+      const chat = await socket.call('session.create', { profile: 'pelly', title: 'Bot Chat', hidden: true, follow_profile_config: true, source: 'gui' })
+      const chatId = chat.result.session_id
+      const lookup = await socket.call('session.list', { profile: 'pelly', title: 'Bot Chat', include_hidden: true, limit: 200 })
+      assert.equal(lookup.result.sessions.length, 1)
+      assert.equal(lookup.result.sessions[0].id, chatId)
+      assert.equal(lookup.result.sessions[0].resolved_id, chatId)
+      assert.equal(lookup.result.sessions[0].profile, 'pelly')
+      assert.equal((await socket.call('session.list', { profile: 'pelly', title: 'Bot Chat' })).result.sessions.length, 0)
+      assert.equal((await socket.call('session.list', { profile: 'default', title: 'Bot Chat', include_hidden: true })).result.sessions.length, 0)
+      assert.equal((await socket.call('session.list', {})).result.sessions.some(row => row.id === chatId), false)
+      assert.equal((await socket.call('session.list', { profile: 'nobody' })).error.code, 4001)
+      assert.equal((await socket.call('profiles.list', {})).result.profiles[1].canonical_session.resolved_id, chatId)
+      // It starts on the bot's model, and the soul section answers for it only.
+      const resumed = await socket.call('session.resume', { session_id: chatId, profile: 'pelly', omit_messages: true })
+      assert.equal(resumed.result.session_key, chatId)
+      assert.equal(harness.host.soulFor(chatId), 'You are Pelly. Codeword PELICAN.')
+      const plain = await socket.call('session.create', {})
+      assert.equal(harness.host.soulFor(plain.result.session_id), '')
+      // Redde's Start Fresh: an unwritten chat is simply dropped.
+      const aside = await socket.call('session.archive', { session_id: chatId, profile: 'pelly', archived: true })
+      assert.equal(aside.result.archived, true)
+      assert.equal((await socket.call('session.list', { profile: 'pelly', title: 'Bot Chat', include_hidden: true })).result.sessions.length, 0)
+
+      // Avatar: a data URL in, the same out; ok + asset back as Hermex checks.
+      const set = await socket.call('profiles.set_asset', { name: 'pelly', asset: 'avatar', data: 'data:image/jpeg;base64,/9j/AA==' })
+      assert.deepEqual(set.result, { ok: true, asset: 'avatar', name: 'pelly' })
+      const got = await socket.call('profiles.get_asset', { name: 'pelly', asset: 'avatar' })
+      assert.equal(got.result.found, true)
+      assert.equal(got.result.data, 'data:image/jpeg;base64,/9j/AA==')
+      assert.equal((await socket.call('profiles.list', {})).result.profiles[1].has_avatar, true)
+      await socket.call('profiles.set_asset', { name: 'pelly', asset: 'avatar', clear: true })
+      assert.equal((await socket.call('profiles.get_asset', { name: 'pelly', asset: 'avatar' })).result.found, false)
+
+      // REST: the soul file, the profile list, and delete (never the main one).
+      assert.equal((await api(harness.base, '/api/profiles/pelly/soul', { cookie })).json.content, 'You are Pelly. Codeword PELICAN.')
+      assert.equal((await api(harness.base, '/api/profiles/pelly/soul', { method: 'PUT', cookie, body: { content: 'New soul.' } })).status, 200)
+      assert.equal(harness.host.soulFor(chatId), '')
+      assert.deepEqual((await api(harness.base, '/api/profiles', { cookie })).json.profiles, ['default', 'pelly', 'quill'])
+      assert.equal((await api(harness.base, '/api/profiles/default', { method: 'DELETE', cookie })).status, 400)
+      assert.equal((await api(harness.base, '/api/profiles/pelly', { method: 'DELETE', cookie })).json.ok, true)
+      assert.equal((await api(harness.base, '/api/profiles/pelly', { method: 'DELETE', cookie })).status, 404)
+      assert.deepEqual((await socket.call('profiles.list', {})).result.profiles.map(row => row.name), ['default', 'quill'])
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('profiles.configure, slash.exec, complete.slash and clarify.respond answer as Redde and Hermex expect', async () => {
   const harness = await boot()
   try {

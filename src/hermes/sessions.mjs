@@ -78,15 +78,20 @@ export function createSessionRegistry({ backend, dir, logger = console }) {
    * Mint a draft id and remember what the composer picked.
    * @param {object} [input] draft fields.
    * @param {string} [input.cwd] working folder chosen at creation.
+   * @param {string} [input.profile] the bot whose chat this is.
+   * @param {boolean} [input.hidden] kept out of ordinary lists (a Bot Chat).
    * @returns {object} draft record.
    */
-  function createDraft({ cwd } = {}) {
+  function createDraft({ cwd, profile, hidden } = {}) {
     const id = 'dsh-draft-' + (++counter) + '-' + randomUUID().slice(0, 8)
     const entry = {
       id,
       createdAt: Math.floor(Date.now() / 1000),
       backendId: undefined,
       ...(typeof cwd === 'string' && cwd.length > 0 ? { cwd } : {}),
+      // A bot's chat names its bot; a chat with no profile is the main one's.
+      ...(typeof profile === 'string' && profile.length > 0 && profile !== 'default' ? { profile } : {}),
+      ...(hidden === true ? { hidden: true } : {}),
     }
     drafts.set(id, entry)
     scheduleSave()
@@ -219,6 +224,54 @@ export function createSessionRegistry({ backend, dir, logger = console }) {
   }
 
   /**
+   * The draft a chat came from, by its client id or its DSH session id.
+   * @param {string} id client or backend id.
+   * @returns {object|undefined} the draft.
+   */
+  function ownerOf(id) {
+    const key = String(id)
+    const direct = drafts.get(key)
+    if (direct !== undefined) return direct
+    for (const entry of drafts.values()) {
+      if (entry.backendId === key) return entry
+    }
+    return undefined
+  }
+
+  /**
+   * The profile a chat belongs to: its bot's name, or "default".
+   * @param {string} id client or backend id.
+   * @returns {string} profile name.
+   */
+  function profileOf(id) {
+    const profile = ownerOf(id)?.profile
+    return typeof profile === 'string' && profile.length > 0 ? profile : 'default'
+  }
+
+  /**
+   * Whether a chat is hidden from ordinary lists (a Bot Chat).
+   * @param {string} id client or backend id.
+   * @returns {boolean} hidden.
+   */
+  function isHidden(id) {
+    return ownerOf(id)?.hidden === true
+  }
+
+  /**
+   * Drafts of one profile that have no DSH session yet.
+   * @param {string} profile profile name.
+   * @returns {object[]} drafts.
+   */
+  function unpromotedOf(profile) {
+    const rows = []
+    for (const entry of drafts.values()) {
+      if (typeof entry.backendId === 'string' && entry.backendId.length > 0) continue
+      if ((entry.profile ?? 'default') === profile) rows.push(entry)
+    }
+    return rows
+  }
+
+  /**
    * Forget a draft whose chat is gone.
    * @param {string} id client id.
    * @returns {void}
@@ -241,5 +294,5 @@ export function createSessionRegistry({ backend, dir, logger = console }) {
     return folders
   }
 
-  return { createDraft, draft, resolve, isDraft, promote, noteTitle, update, cwds, forget, save: scheduleSave }
+  return { createDraft, draft, resolve, isDraft, promote, noteTitle, update, cwds, forget, ownerOf, profileOf, isHidden, unpromotedOf, save: scheduleSave }
 }

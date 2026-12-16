@@ -5,6 +5,23 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Added
+
+- **Bots on the Hermes listener (Redde and Hermex).** `profiles.create`,
+  `profiles.list` (every bot, with its Bot Chat as `canonical_session`),
+  `profiles.describe`, `profiles.configure` (soul, description, model,
+  revision-checked `ui_meta`; tools, skills and MCP servers report
+  `applied:false`), `profiles.get_asset`/`set_asset` (avatar), `DELETE
+  /api/profiles/{name}` and `/api/profiles/{bot}/soul`. Bots live in
+  `bots.json` in the facade state directory. A bot's chat is a DSH session
+  created with `profile`: listed only under its bot (`session.list` now honours
+  `profile`, `title`, `include_hidden` and answers a lookup with `resolved_id`),
+  started on the bot's model, and given the bot's soul through one DSH
+  system-prompt section (`hermes-facade/bot-soul`) that answers per session and
+  contributes nothing to any other chat. `session.archive` (Redde's Start
+  Fresh) is served. Bot chats are kept out of the main profile's lists and
+  project lanes.
+
 ### Fixed
 
 - **Redde can chat on the Hermes listener (`:9121`).** Redde's "Hermes
