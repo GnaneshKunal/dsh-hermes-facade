@@ -1289,11 +1289,12 @@ test('config.set applies a model and an effort and echoes the host fields', asyn
       const resumed = await socket.call('session.resume', { session_id: 'sess-mock', profile: 'default', omit_messages: true })
       assert.equal(resumed.result.info.reasoning_effort, 'high')
 
-      // Fast is not a DSH setting. A 200 that echoes it made the phone show a
-      // state the host never stored; a key-level refusal lets the control
-      // revert and keeps config.set itself available.
+      // Fast is not a DSH setting. Without dsh-openrouter-plus a 200 would
+      // show a state nothing stored; a key-level refusal lets the control
+      // revert, keeps config.set available, and names the plugin that adds it.
       const fast = await socket.call('config.set', { session_id: 'sess-mock', key: 'fast', value: 'on' })
       assert.equal(fast.error.code, -32000)
+      assert.match(fast.error.message, /dsh-openrouter-plus/)
 
       // A key DSH cannot write fails alone; -32601 would mark config.set itself
       // unavailable and take the model/effort/Fast controls with it.

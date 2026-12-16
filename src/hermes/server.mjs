@@ -32,6 +32,7 @@ import { createEventHub, publishSessionsChanged } from './events.mjs'
 import { createChangeBroadcaster } from './changes.mjs'
 import { createMethods } from './methods.mjs'
 import { catalogOf } from './plugin-catalog.mjs'
+import { createFastMode } from './fast.mjs'
 import { decodeUpload, sanitizeUploadName } from './uploads.mjs'
 import {
   COOKIE_AT,
@@ -551,11 +552,14 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
 
   /** Followers of turns other clients start; created below, read lazily. */
   let foreign
+  // Fast, through dsh-openrouter-plus when that plugin is installed.
+  const fast = createFastMode({ host, preset: config.fastPreset })
   const runner = createTurnRunner({
     backend,
     hub,
     requestClient: requests.call,
     host,
+    fast,
     resolveBackendSession: id => sessions.resolve(id),
     onSettled: id => bumpRevision(id),
     externalBusy: id => foreign?.isActive(id) === true,
@@ -571,12 +575,12 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       hub,
       runner,
       sessions,
-      infoOf: backendId => infoPayload(backend, backendId, host),
+      infoOf: backendId => infoPayload(backend, backendId, host, fast),
       logger,
     })
     : undefined
   const methods = createMethods({
-    backend, hub, runner, requests, sessions, uploadsDir: uploads, botsDir: botFolders, host, foreign, bots, bumpRevision, logger,
+    backend, hub, runner, requests, sessions, uploadsDir: uploads, botsDir: botFolders, host, foreign, bots, bumpRevision, logger, fast,
     transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
   })
   // Hermex tells an @mentioned agent to use message_agent, a Hermes host tool;
