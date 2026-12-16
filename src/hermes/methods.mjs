@@ -16,11 +16,12 @@ import { basename, join, sep } from 'node:path'
 
 import { approvalInfoOf, ASK_PRESET, AUTO_PRESET, FULL_ACCESS_PRESET, presetForMode, readPreset } from './approvals.mjs'
 import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
+import { FastUnavailable, OPENROUTER_PLUS_HINT } from './fast.mjs'
 import { infoPayload } from './turn.mjs'
 import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
 import { BOT_CHAT_TITLE, createProfileMethods } from './profiles.mjs'
-import { catalogVersionOf, installSpecOf } from './plugin-catalog.mjs'
+import { catalogVersionOf, featuredSpecOf, installSpecOf } from './plugin-catalog.mjs'
 import {
   assertChanged, installReplyOf, listableBundle, parseManageParams, PLUGIN_CODES, pluginRowOf, pluginsBodyOf, removalRefusalOf, toggleReplyOf,
   updateReplyOf,
@@ -185,7 +186,7 @@ function projectOf(workspace) {
  * @param {object} [options.logger] logger.
  * @returns {{dispatch: Function, unavailable: Set<string>}} methods.
  */
-export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, botsDir, host, foreign, bots, bumpRevision = () => {}, transcript, logger = console }) {
+export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, botsDir, host, foreign, bots, bumpRevision = () => {}, transcript, fast, logger = console }) {
   const unavailable = new Set()
   /** Bot profiles; a gateway built without a bot store has only the main profile. */
   const profiles = bots === undefined ? undefined : createProfileMethods({ bots, sessions, host, listSessions: rawRows })
@@ -341,7 +342,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       const { running, ...rest } = draftInfo(owner, await defaultState())
       info = rest
     } else {
-      info = await infoPayload(backend, backendId, host)
+      info = await infoPayload(backend, backendId, host, fast)
       const pending = pendingPreset(sessionId)
       if (pending !== undefined) Object.assign(info, approvalInfoOf(pending))
     }
@@ -411,6 +412,72 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       ?? (isUnpromoted(sessionId) ? fallback : await readPreset(host, sessions.resolve(sessionId)))
     if (current !== undefined && current !== FULL_ACCESS_PRESET) return undefined
     return switchPreset(sessionId, fallback === undefined || fallback === FULL_ACCESS_PRESET ? ASK_PRESET : fallback)
+  }
+
+  /**
+   * The provider route a chat runs on: its own pick, else the host default.
+   * @param {string} sessionId client or DSH id.
+   * @returns {Promise<string|undefined>} provider.
+   */
+  async function providerOf(sessionId) {
+    if (isUnpromoted(sessionId)) {
+      const draft = sessions.ownerOf(sessionId)
+      if (typeof draft?.provider === 'string' && draft.provider.length > 0) return draft.provider
+    } else {
+      const selection = await host?.modelSelection?.(sessions.resolve(sessionId)).catch(() => undefined)
+      if (typeof selection?.provider === 'string' && selection.provider.length > 0) return selection.provider
+    }
+    return (await defaultState()).provider
+  }
+
+  /**
+   * Turn Fast on or off for one chat, or remember it for a chat with no
+   * session yet. A draft is checked now, so the switch is refused at once
+   * when it could never apply.
+   * @param {string} sessionId client or DSH id.
+   * @param {boolean} enabled wanted state.
+   * @returns {Promise<void>} resolves once the relay confirms (or the draft remembers).
+   */
+  async function switchFast(sessionId, enabled) {
+    const provider = await providerOf(sessionId)
+    const owner = sessions.ownerOf(sessionId)
+    let state
+    try {
+      if (isUnpromoted(sessionId)) {
+        await fast.check(provider)
+        if (owner !== undefined) sessions.update(owner.id, { fast: enabled })
+        state = enabled
+      } else {
+        state = await fast.set(sessions.resolve(sessionId), provider, enabled)
+      }
+    } catch (error) {
+      if (error instanceof FastUnavailable) throw rpcError(-32000, error.message)
+      throw error
+    }
+    if (state !== enabled) {
+      throw rpcError(-32000, 'dsh-openrouter-plus kept this chat ' + (state ? 'on' : 'off') + ' a Fast preset.')
+    }
+    // Hermex changes only the control it wrote; the rest of the info is resent
+    // so the chips it clears on a missing field stay.
+    await publishApprovals(sessionId)
+  }
+
+  /**
+   * Apply a draft's Fast choice once it has a DSH session, before its first
+   * prompt runs. Off needs no write: a new session starts on the default.
+   * @param {string} sessionId client id of a promoted chat.
+   * @returns {Promise<void>} resolves when nothing is pending.
+   */
+  async function applyPendingFast(sessionId) {
+    const owner = sessions.ownerOf(sessionId)
+    if (owner?.fast !== true || fast === undefined) return
+    try {
+      await fast.set(sessions.resolve(sessionId), await providerOf(sessionId), true)
+    } catch (error) {
+      throw rpcError(-32000, 'Fast was on for this chat but could not be applied, so nothing was sent: ' +
+        String(error?.message ?? error) + '. Turn Fast off and try again.')
+    }
+    sessions.update(owner.id, { fast: undefined })
   }
 
   /**
@@ -577,6 +644,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       ...(typeof provider === 'string' && provider.length > 0 ? { provider } : {}),
       ...(typeof effort === 'string' && effort.length > 0 ? { reasoning_effort: effort } : {}),
       ...approvalInfoOf(draft.permission ?? defaults.permission),
+      ...(typeof draft.fast === 'boolean' ? { fast: draft.fast } : {}),
       terminal_backend: TERMINAL_BACKEND,
     }
   }
@@ -951,6 +1019,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
           throw rpcError(-32000, String(error?.message ?? error))
         }
         await applyPendingPreset(sessionId)
+        await applyPendingFast(sessionId)
         const accepted = await runner.start({ sessionId, text, images })
         bumpRevision(sessionId)
         return accepted
@@ -1226,11 +1295,20 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
             effort: String(applied.json?.effective_effort ?? value),
           }
         }
-        // Fast mode is not a DSH setting. Echoing success used to make the
-        // phone display a state the host never stored; a key-level refusal
-        // keeps config.set itself available and lets that control revert.
+        // DSH has no fast mode; dsh-openrouter-plus's throughput presets are
+        // the nearest real thing, so Fast drives those when the plugin is
+        // there. Without it the refusal says what to install. A key-level
+        // error keeps config.set available and lets the control revert,
+        // where an echoed success would show a state nothing stored.
         if (key === 'fast') {
-          throw rpcError(-32000, 'config.set fast is not supported by DeepSeek Harness')
+          if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+          const enabled = ['on', '1', 'true'].includes(value)
+          if (!enabled && !['off', '0', 'false'].includes(value)) throw rpcError(-32602, 'fast takes on or off')
+          if (fast === undefined) {
+            throw rpcError(-32000, 'config.set fast is not supported by DeepSeek Harness. ' + OPENROUTER_PLUS_HINT)
+          }
+          await switchFast(sessionId, enabled)
+          return { ok: true, key, scope: 'session', value, confirm_required: false, deferred: false }
         }
         if (key === 'yolo') {
           if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
@@ -1466,10 +1544,21 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
               if (await host.plugins.marketIndexes() === undefined) {
                 throw rpcError(PLUGIN_CODES.refused, 'This host does not run the DSH plugin market.')
               }
-              const version = await catalogVersionOf(host.plugins, name, parsed.ref)
+              let version
+              try {
+                version = await catalogVersionOf(host.plugins, name, parsed.ref)
+              } catch (error) {
+                // A featured plugin no index lists installs from its repository.
+                if (featuredSpecOf(name) === undefined || error?.rpcCode !== PLUGIN_CODES.missing) throw error
+              }
               const installed = (await host.plugins.listBundles())
                 .find(bundle => bundle?.name === name && bundle.availability !== 'missing')
-              if (installed === undefined) {
+              if (version === undefined) {
+                if (installed !== undefined) {
+                  throw rpcError(PLUGIN_CODES.refused, name + ' already exists on this host (version ' + String(installed.version ?? 'unknown') + ').')
+                }
+                change = await host.plugins.installBundle(featuredSpecOf(name), { enabled: parsed.enable })
+              } else if (installed === undefined) {
                 // `expected` makes DSH undo an install that delivers anything else.
                 change = await host.plugins.installBundle(version.install.spec, {
                   enabled: parsed.enable,

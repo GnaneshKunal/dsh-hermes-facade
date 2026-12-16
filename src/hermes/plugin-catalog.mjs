@@ -13,7 +13,58 @@
  * @module dsh-hermes-facade/src/hermes/plugin-catalog
  */
 
+import { OPENROUTER_PLUS, OPENROUTER_PLUS_REPO } from './fast.mjs'
 import { PLUGIN_CODES, pluginError } from './plugins.mjs'
+
+/**
+ * Plugins the phone's own controls depend on, offered in Discover even when no
+ * configured index lists them: the Fast switch only works with
+ * dsh-openrouter-plus, so the place that says so must be able to install it.
+ * An index entry of the same name wins, with its pinned version.
+ */
+export const FEATURED = Object.freeze([
+  Object.freeze({
+    name: OPENROUTER_PLUS,
+    title: 'OpenRouter Plus',
+    repo: 'https://github.com/' + OPENROUTER_PLUS_REPO,
+    spec: 'github:' + OPENROUTER_PLUS_REPO,
+    category: 'models',
+    maintainer: 'Gnanesh Kunal',
+    description: 'OpenRouter routing presets per chat: fastest, cheapest, flex or priority endpoints and a ' +
+      'precision floor. Turns on Fast in the chat composer.',
+  }),
+])
+
+/**
+ * A featured plugin as a catalog row. It has no index version, so `sha` is
+ * empty and an install takes the repository's default branch.
+ * @param {object} featured FEATURED entry.
+ * @returns {object} row.
+ */
+export function featuredRowOf(featured) {
+  return {
+    name: featured.name,
+    title: featured.title,
+    repo: featured.repo,
+    sha: '',
+    sha_short: 'latest',
+    tier: 'community',
+    category: featured.category,
+    maintainer: featured.maintainer,
+    version: '',
+    description: featured.description,
+    requires_hermes: '',
+  }
+}
+
+/**
+ * The install spec of a featured plugin, or undefined for any other name.
+ * @param {string} name package name.
+ * @returns {string|undefined} spec.
+ */
+export function featuredSpecOf(name) {
+  return FEATURED.find(entry => entry.name === name)?.spec
+}
 
 /** Entries read per call; DSH's own maximum. */
 const PAGE = 100
@@ -127,6 +178,9 @@ export async function catalogOf(plugins) {
     }
   }
   if (read === 0 && failure !== undefined) throw failure
+  for (const featured of FEATURED) {
+    if (!rows.has(featured.name)) rows.set(featured.name, featuredRowOf(featured))
+  }
   return { entries: [...rows.values()], removed: [] }
 }
 

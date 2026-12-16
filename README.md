@@ -104,6 +104,17 @@ connection, so a phone does not stream what a second device is doing. Approvals 
 questions still reach every client. Set `eventScope: all` in the plugin's config row
 to send every client every chat.
 
+## Fast
+
+DSH has no fast mode of its own, so the composer's Fast switch works through the
+[dsh-openrouter-plus](https://github.com/GnaneshKunal/dsh-openrouter-plus) plugin. With it
+installed and the chat's OpenRouter provider routed through its relay, Fast on sets that
+chat's routing preset to **Fastest · standard price** (sorted by throughput, without the
+priority premium); Fast off hands the chat back to the plugin's default. Set
+`fastPreset: fastest` in the plugin's config row to use **Fastest · any price** instead,
+which lets a premium endpoint win. Without the plugin, or on a provider it does not route,
+Fast is refused and the switch reverts. Discover always offers the plugin.
+
 ## Plugins from the phone
 
 Discover lists the plugins of the indexes configured in DSH under Plugins ->

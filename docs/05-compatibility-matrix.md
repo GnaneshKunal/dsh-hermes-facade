@@ -158,7 +158,7 @@ through the durable parent address.
 | Model picker | `model.options` | **WORKS** | providers/models from the DSH catalog, with the active tick from the session | — |
 | Reasoning effort | `config.set` `reasoning` | **WORKS** | applied through the facade; the reply carries the effective level | — |
 | Model switch | `config.set` `model` | **WORKS** | applied through `session/selectModel`; drafts remember it | — |
-| Fast mode | `config.set` `fast` | **-32000** | refused with a key-level error, so the chip reverts instead of showing a false state | needs a DSH fast-mode primitive |
+| Fast mode | `config.set` `fast` | **WORKS** with dsh-openrouter-plus | sets the chat's preset on the relay that carries its provider: `fastest-standard` (default) or `fastest` (`fastPreset`); off clears only a Fast preset; `session.info` carries `fast`. Without the plugin, or on a provider it does not route, a key-level -32000 that names the plugin, so the chip reverts | a DSH fast-mode primitive, for chats not on OpenRouter |
 | YOLO / approvals mode | `config.set` `yolo`, `approvals.mode` | **WORKS** (per chat) | both switch the chat's DSH permission preset through `/permission` and answer after reading it back: manual `workspace-write`, smart `auto` (refused unless Auto review is loaded), off and YOLO `danger-full-access`. `session.info` carries the preset as `yolo` + `approval_mode`; Full access reports mode `yolo`, because Hermex locks its YOLO switch on when the mode is `off`. The DSH default is never written | — |
 | Personality | `config.set` `personality` | **-32000** | the picker errors; DSH has agent presets, not personalities | maybe: map to presets |
 | Commands | `commands.catalog` | **WORKS** | slash commands as pairs + canon; the host-only `/goal` row carries its argument hint | no categories/skills half |
@@ -266,7 +266,7 @@ answers a plain 404 instead of "Session not found" (`/search` now works), `sourc
 requests are gated on `client.capabilities` (and a raw JSON-RPC answer withdraws the frame), the login rate limit
 keys on the forwarded client rather than the shared proxy address, an empty prompt no longer promotes a draft, two
 concurrent submits share one session and run in order, `session.info` falls back to the catalog default when the
-session names no model, and Fast is refused instead of echoed (YOLO was refused too until it was mapped to DSH's permission presets). What remains:
+session names no model, and Fast is refused instead of echoed unless dsh-openrouter-plus can apply it (YOLO was refused too until it was mapped to DSH's permission presets). What remains:
 
 1. **Git writes depend on the local git setup.** Stage/unstage/revert, commit, push and branch switch are
    wired, but push needs an `origin`/upstream and non-interactive credentials (`GIT_TERMINAL_PROMPT=0`), commit

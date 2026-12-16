@@ -42,3 +42,9 @@ test('interactionTimeoutMs defaults to ten minutes, keeps 0 and stays within a t
   // A longer delay overflows Node's timer and would expire the card at once.
   assert.equal(resolveConfig({ interactionTimeoutMs: 30 * 24 * 3600 * 1000 }).interactionTimeoutMs, 2 ** 31 - 1)
 })
+
+test('fastPreset is fastest-standard unless it is fastest', () => {
+  assert.equal(resolveConfig({}).fastPreset, 'fastest-standard')
+  assert.equal(resolveConfig({ fastPreset: 'fastest' }).fastPreset, 'fastest')
+  assert.equal(resolveConfig({ fastPreset: 'priority' }).fastPreset, 'fastest-standard')
+})

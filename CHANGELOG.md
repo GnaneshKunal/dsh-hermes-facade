@@ -25,6 +25,16 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   answering one, and a chat may send six messages per ten minutes. Before this, an
   agent asked to reach a bot had no honest way to do it, and one forged a login to
   the gateway instead.
+- **Fast through dsh-openrouter-plus (Hermes listener).** With
+  [dsh-openrouter-plus](https://github.com/GnaneshKunal/dsh-openrouter-plus) installed,
+  `config.set fast` sets the chat's routing preset on the relay that carries its
+  provider: **Fastest · standard price** by default, or **Fastest · any price** with
+  `fastPreset: fastest`. Off clears only a Fast preset, so Priority or Flex chosen on
+  the desktop stays. A new chat applies it before its first prompt. `session.info`
+  carries `fast` when the relay can say. Without the plugin, or on a provider it does
+  not route, Fast is still refused, and the message now says what to install.
+- **Discover always offers dsh-openrouter-plus.** It installs from its repository when
+  no configured index lists it; an index entry of that name wins.
 
 ### Fixed
 

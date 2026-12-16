@@ -47,9 +47,10 @@ function jsonOf(data) {
  * @param {object} backend facade client.
  * @param {string} sessionId session id.
  * @param {object} [host] host adapter, for the permission preset.
+ * @param {object} [fast] Fast switch (`fast.mjs`); `fast` is left out when it cannot tell.
  * @returns {Promise<object>} info fields without `running`.
  */
-export async function infoPayload(backend, sessionId, host) {
+export async function infoPayload(backend, sessionId, host, fast) {
   // The Files/Git entries appear only when the host names a local backend.
   const info = { session_id: sessionId, terminal_backend: TERMINAL_BACKEND }
   try {
@@ -83,6 +84,8 @@ export async function infoPayload(backend, sessionId, host) {
     if (typeof effort === 'string' && effort.length > 0) info.reasoning_effort = effort
   } catch { /* the effort is advisory */ }
   Object.assign(info, approvalInfoOf(await readPreset(host, sessionId)))
+  const on = await fast?.read(sessionId, info.provider)
+  if (typeof on === 'boolean') info.fast = on
   return info
 }
 
@@ -108,6 +111,7 @@ export function createTurnRunner({
   hub,
   requestClient,
   host,
+  fast,
   resolveBackendSession = id => id,
   onSettled,
   externalBusy = () => false,
@@ -285,7 +289,7 @@ export function createTurnRunner({
         throw new Error(String(detail))
       }
       const controller = new AbortController()
-      const info = await infoPayload(backend, backendSessionId, host)
+      const info = await infoPayload(backend, backendSessionId, host, fast)
       // The phone holds the draft id for this chat; every frame speaks it.
       info.session_id = sessionId
       const wasRunning = active.has(sessionId)

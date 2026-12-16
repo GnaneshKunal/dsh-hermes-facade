@@ -116,6 +116,10 @@ export function resolveConfig(raw = {}) {
     // `open` sends a Hermes client the events of the chats it has used on that
     // connection; `all` sends every client every chat.
     eventScope: raw.eventScope === 'all' ? 'all' : 'open',
+    // The dsh-openrouter-plus preset Fast turns on: `fastest-standard` sorts by
+    // throughput without the priority premium, `fastest` lets a premium
+    // endpoint win. Anything else reads as the first.
+    fastPreset: raw.fastPreset === 'fastest' ? 'fastest' : 'fastest-standard',
     lanHost,
   }
 }

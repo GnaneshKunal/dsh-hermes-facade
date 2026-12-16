@@ -6,7 +6,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { createMethods } from '../src/hermes/methods.mjs'
-import { catalogOf, catalogRowOf, installSpecOf } from '../src/hermes/plugin-catalog.mjs'
+import { catalogOf, catalogRowOf, FEATURED, installSpecOf } from '../src/hermes/plugin-catalog.mjs'
+
+/** Rows the catalog carries even when no index lists them. */
+const FEATURED_NAMES = FEATURED.map(featured => featured.name)
 
 /** One index entry, newest version first; `broken` versions do not run on this DSH. */
 function entry(name, versions, { broken = [], ...rest } = {}) {
@@ -79,12 +82,13 @@ test('the catalog carries every page of every index, once per name', async () =>
     b: [entry('three', ['9.0.0']), entry('four', ['1.0.0'])],
   })
   const { entries, removed } = await catalogOf(host.plugins)
-  assert.deepEqual(entries.map(row => row.name + '@' + row.version), ['one@1.0.0', 'two@1.0.0', 'three@1.0.0', 'four@1.0.0'])
+  assert.deepEqual(entries.map(row => row.name + '@' + row.version),
+    ['one@1.0.0', 'two@1.0.0', 'three@1.0.0', 'four@1.0.0', ...FEATURED_NAMES.map(name => name + '@')])
   assert.deepEqual(removed, [])
 })
 
-test('the catalog is empty without indexes and fails when none can be read', async () => {
-  assert.deepEqual((await catalogOf(hostOf({}).plugins)).entries, [])
+test('the catalog holds only the featured rows without indexes and fails when none can be read', async () => {
+  assert.deepEqual((await catalogOf(hostOf({}).plugins)).entries.map(row => row.name), FEATURED_NAMES)
   await assert.rejects(catalogOf(hostOf({ down: new Error('unreachable') }).plugins), /unreachable/)
 })
 
@@ -181,4 +185,21 @@ test('remove uninstalls the user\'s own plugins, never this one or what DSH ship
   assert.deepEqual(host.calls, [])
   assert.equal((await host.manage({ action: 'remove', name: 'demo' })).ok, true)
   assert.deepEqual(host.calls, [['remove', 'demo']])
+})
+
+test('dsh-openrouter-plus is in Discover, and an index entry of that name wins', async () => {
+  const featured = (await catalogOf(hostOf({ a: [entry('one', ['1.0.0'])] }).plugins)).entries
+    .find(row => row.name === 'dsh-openrouter-plus')
+  assert.equal(featured.repo, 'https://github.com/GnaneshKunal/dsh-openrouter-plus')
+  assert.match(featured.description, /Fast/)
+  const indexed = (await catalogOf(hostOf({ a: [entry('dsh-openrouter-plus', ['0.10.1'])] }).plugins)).entries
+  assert.deepEqual(indexed.map(row => row.name + '@' + row.version), ['dsh-openrouter-plus@0.10.1'])
+})
+
+test('a featured plugin no index lists installs from its repository, once', async () => {
+  const host = hostOf({ a: [entry('one', ['1.0.0'])] })
+  await host.manage({ action: 'install', catalog_name: 'dsh-openrouter-plus', enable: true })
+  assert.deepEqual(host.calls, [['install', 'github:GnaneshKunal/dsh-openrouter-plus', { enabled: true }]])
+  host.bundles.push({ name: 'dsh-openrouter-plus', version: '0.10.1', availability: 'profile', enabled: true })
+  await assert.rejects(host.manage({ action: 'install', catalog_name: 'dsh-openrouter-plus' }), /already exists/)
 })

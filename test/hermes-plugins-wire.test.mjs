@@ -841,7 +841,7 @@ test('the Discover catalog is served signed in, compressed, and honest about wha
     for (const encoding of ['gzip', 'identity']) {
       const reply = await api(harness.base, path, { cookie, headers: { 'accept-encoding': encoding } })
       assert.equal(reply.headers.get('content-encoding'), encoding === 'gzip' ? 'gzip' : null)
-      assert.deepEqual(reply.json.entries.map(entry => entry.name), [KEY])
+      assert.deepEqual(reply.json.entries.map(entry => entry.name), [KEY, 'dsh-openrouter-plus'])
     }
   })
 })
