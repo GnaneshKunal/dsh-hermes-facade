@@ -7,6 +7,17 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Added
 
+- **The chat's real permission mode, shown and switchable (Hermes listener).**
+  Every `session.info` reports the DSH permission preset the chat runs under,
+  where it used to say YOLO off even in Full access. `config.set` `yolo` and
+  `approvals.mode` switch it through DSH's `/permission` command and answer only
+  once the host confirms: Manual is `workspace-write`, Smart is Auto review, Off
+  and YOLO are Full access. A switch covers the current chat only and never the
+  DSH default, although Hermex lists the modes under "All chats in this
+  Profile". Smart is refused when Auto review is not enabled. A mode picked
+  before the first message is applied before that message is sent, or the
+  message is refused. A preset that cannot be read shows as `unknown`, one
+  Hermex has no mode for as `custom`.
 - **Bots on the Hermes listener (Redde and Hermex).** `profiles.create`,
   `profiles.list` (every bot, with its Bot Chat as `canonical_session`),
   `profiles.describe`, `profiles.configure` (soul, description, model,

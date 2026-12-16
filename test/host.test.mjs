@@ -1500,3 +1500,25 @@ test('promptSection registers one section that answers per DSH session', () => {
   const bare = createDshHost({ ctx: { ...ctx, inject: undefined }, logger: { info() {}, warn() {} } })
   assert.equal(typeof bare.promptSection(() => ''), 'function')
 })
+
+test('sessionPermission tells an unknown preset from a known one', async () => {
+  const read = projections => build({}, { projections }).host.sessionPermission('s1')
+  assert.equal(await read({ kind: 'sequenced', values: { permissions: { currentValue: 'danger-full-access' } } }), 'danger-full-access')
+  assert.equal(await read({ kind: 'sequenced', values: {} }), undefined)
+  assert.equal(await read(null), undefined)
+  // Cached hints from an older log format do not prove the current permission.
+  assert.equal(await read({ kind: 'migration-required', values: { permissions: { currentValue: 'workspace-write' } } }), undefined)
+})
+
+test('setSessionPermission runs /permission and confirms the result', async () => {
+  const permissions = currentValue => ({ projections: { values: { permissions: { currentValue } } } })
+  const { host, calls } = build({}, permissions('auto'))
+  assert.equal(await host.setSessionPermission('s1', 'auto'), 'auto')
+  assert.equal(calls.find(entry => entry.method === 'execute').args.line, '/permission auto')
+  // The profile default is never written.
+  assert.equal(calls.some(entry => entry.namespace === 'settings'), false)
+  await assert.rejects(host.setSessionPermission('s1', 'workspace-write'), /still reports auto/)
+  await assert.rejects(build().host.setSessionPermission('s1', 'auto'), /could not be confirmed/)
+  await assert.rejects(build({}, { command: 'error' }).host.setSessionPermission('s1', 'auto'), /already active/)
+  await assert.rejects(build({}, { command: 'unknown' }).host.setSessionPermission('s1', 'auto'), /no \/permission command/)
+})

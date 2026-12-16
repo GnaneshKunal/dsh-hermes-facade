@@ -121,6 +121,9 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
   // Registry-global visibility sets, mirroring the real workspace baseline.
   const pinned = new Set()
   const archived = new Set()
+  /** Permission preset by session, and the presets on offer (Auto review is off, as DSH ships). */
+  const permissions = new Map()
+  const permissionPresets = ['workspace-write', 'danger-full-access']
   /** Pending clarifications, same shape. */
   const pendingClarifications = new Map()
   /** Standing grants for the mock, mirroring src/host.mjs ("session"/"always"). */
@@ -503,8 +506,25 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
     async executeCommand({ sessionId, line } = {}) {
       if (typeof sessionId !== 'string' || sessionId.length === 0) throw new Error('executeCommand needs a sessionId')
       const text = String(line ?? '').trim()
+      const permission = /^\/permission\s+(\S+)$/.exec(text)
+      if (permission !== null) {
+        if (!permissionPresets.includes(permission[1])) {
+          return { commandId: 'mock-command', result: { kind: 'error', text: 'unknown preset "' + permission[1] + '"' } }
+        }
+        permissions.set(sessionId, permission[1])
+        return { commandId: 'mock-command', result: { kind: 'success', text: 'preset ' + permission[1] } }
+      }
       if (!/^\/goal(?:\s|$)/.test(text)) return undefined
       return { commandId: 'mock-command', result: { kind: 'success', text: 'Mock goal command: ' + text } }
+    },
+    /** Presets a mock session can switch to; a test adds `auto` to load Auto review. */
+    permissionPresets,
+    async permissionCatalog() { return { presets: [...permissionPresets], defaultPreset: 'workspace-write' } },
+    async sessionPermission(sessionId) { return permissions.get(sessionId) ?? 'workspace-write' },
+    async setSessionPermission(sessionId, preset) {
+      const { result } = await this.executeCommand({ sessionId, line: '/permission ' + preset })
+      if (result.kind !== 'success') throw new Error(result.text)
+      return this.sessionPermission(sessionId)
     },
     /** The mock host keeps no goal state, so no session has a current goal. */
     async sessionGoal() { return undefined },
@@ -559,6 +579,8 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
     async forkSession({ sessionId }) {
       const created = ensure(undefined)
       created.projections = { values: { title: 'Fork of ' + ((sessions.get(sessionId)?.projections.values.title) ?? sessionId) } }
+      // DSH keeps the source's permission on a seeded session.
+      if (permissions.has(sessionId)) permissions.set(created.sessionId, permissions.get(sessionId))
       return { ok: true, sessionId: created.sessionId }
     },
     async adoptSession({ sessionId, workspacePath }) {

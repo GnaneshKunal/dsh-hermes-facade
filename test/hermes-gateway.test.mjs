@@ -1193,11 +1193,9 @@ test('config.set applies a model and an effort and echoes the host fields', asyn
       const resumed = await socket.call('session.resume', { session_id: 'sess-mock', profile: 'default', omit_messages: true })
       assert.equal(resumed.result.info.reasoning_effort, 'high')
 
-      // Fast and yolo are not DSH settings. A 200 that echoes them made the phone
-      // show a state the host never stored; a key-level refusal lets the control
+      // Fast is not a DSH setting. A 200 that echoes it made the phone show a
+      // state the host never stored; a key-level refusal lets the control
       // revert and keeps config.set itself available.
-      const yolo = await socket.call('config.set', { session_id: 'sess-mock', key: 'yolo', value: 'on' })
-      assert.equal(yolo.error.code, -32000)
       const fast = await socket.call('config.set', { session_id: 'sess-mock', key: 'fast', value: 'on' })
       assert.equal(fast.error.code, -32000)
 
@@ -4625,4 +4623,224 @@ test('profiles.describe carries the default model Hermex Settings shows', async 
     await harness.gateway.close()
     await harness.facade.close()
   }
+})
+
+/**
+ * Run a body against a booted gateway with one open socket.
+ * @param {(context: object) => Promise<void>} body test body.
+ * @returns {Promise<void>} resolves once closed.
+ */
+async function withChat(body) {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    const { host } = harness
+    const set = (session_id, key, value) => socket.call('config.set', { session_id, profile: 'default', key, value })
+    const shown = async session_id => {
+      const { info } = (await socket.call('session.resume', { session_id, omit_messages: true })).result
+      return { yolo: info.yolo, mode: info.approval_mode }
+    }
+    const newChat = async () => (await socket.call('session.create', {})).result.session_id
+    /** Send a prompt, wait for its turn to end, and return the preset it started under. */
+    const prompt = async session_id => {
+      const original = host.prompt
+      let under
+      host.prompt = async function (input) { under = await host.actual(input.sessionId); return original.call(this, input) }
+      const ended = () => eventsOf(socket, 'message.complete', session_id).length
+      const before = ended()
+      const reply = await socket.call('prompt.submit', { session_id, text: 'hello' })
+      if (reply.error === undefined) await waitUntil(() => ended() > before, 'the turn did not end', 8000)
+      host.prompt = original
+      return { reply, under }
+    }
+    // Reads the mock's state even while a test makes the projection fail.
+    host.actual = host.sessionPermission
+    try {
+      await body({ harness, host, socket, set, shown, newChat, prompt })
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+}
+
+test('a live chat switches its own permission and shows the host state', async () => {
+  await withChat(async ({ host, socket, set, shown }) => {
+    assert.deepEqual(await shown('sess-mock'), { yolo: false, mode: 'manual' })
+
+    const on = await set('sess-mock', 'yolo', 'on')
+    assert.deepEqual(on.result, { ok: true, key: 'yolo', scope: 'session', value: '1' })
+    assert.equal(await host.actual('sess-mock'), 'danger-full-access')
+    // Not "off": Hermex locks its YOLO switch on when the mode is off.
+    assert.deepEqual(await shown('sess-mock'), { yolo: true, mode: 'yolo' })
+
+    // The client changes only the control it wrote, so the frame that arrives
+    // before the reply has to turn YOLO off when Manual is picked.
+    const manual = await set('sess-mock', 'approvals.mode', 'manual')
+    assert.equal(manual.result.value, 'manual')
+    assert.equal(manual.result.scope, 'session')
+    const pushed = eventsOf(socket, 'session.info', 'sess-mock').at(-1)
+    assert.equal(pushed.params.payload.yolo, false)
+    assert.equal(pushed.params.payload.approval_mode, 'manual')
+    assert.equal('running' in pushed.params.payload, false)
+    assert.ok(socket.frames.indexOf(pushed) < socket.frames.indexOf(manual))
+
+    const off = await set('sess-mock', 'approvals.mode', 'off')
+    assert.equal(off.result.value, 'off')
+    assert.equal(await host.actual('sess-mock'), 'danger-full-access')
+    assert.equal((await set('sess-mock', 'yolo', 'off')).result.value, '0')
+    assert.equal(await host.actual('sess-mock'), 'workspace-write')
+
+    assert.equal((await set('', 'approvals.mode', 'manual')).error.code, -32602)
+    assert.equal((await set('sess-mock', 'approvals.mode', 'sometimes')).error.code, -32602)
+  })
+})
+
+test('a preset Hermex has no mode for shows as custom, and YOLO off leaves Smart alone', async () => {
+  await withChat(async ({ host, set, shown }) => {
+    host.permissionPresets.push('read-only', 'auto')
+    await host.setSessionPermission('sess-mock', 'read-only')
+    assert.deepEqual(await shown('sess-mock'), { yolo: false, mode: 'custom' })
+    assert.equal((await set('sess-mock', 'approvals.mode', 'smart')).result.value, 'smart')
+    assert.deepEqual(await shown('sess-mock'), { yolo: false, mode: 'smart' })
+    assert.equal((await set('sess-mock', 'yolo', 'off')).result.value, '0')
+    assert.equal(await host.actual('sess-mock'), 'auto')
+  })
+})
+
+test('YOLO off returns to the host default unless that is Full access', async () => {
+  await withChat(async ({ host, set }) => {
+    const catalog = defaultPreset => async () => ({ presets: ['workspace-write', 'danger-full-access', 'read-only'], defaultPreset })
+    for (const [preset, expected] of [['read-only', 'read-only'], ['danger-full-access', 'workspace-write'], [undefined, 'workspace-write']]) {
+      host.permissionPresets.push('read-only')
+      host.permissionCatalog = catalog(preset)
+      await set('sess-mock', 'yolo', 'on')
+      assert.equal((await set('sess-mock', 'yolo', 'off')).result.value, '0')
+      assert.equal(await host.actual('sess-mock'), expected)
+    }
+  })
+})
+
+test('a chat that turned YOLO off stays off on its next prompt', async () => {
+  await withChat(async ({ host, set, shown, newChat, prompt }) => {
+    const id = await newChat()
+    assert.deepEqual(await shown(id), { yolo: false, mode: 'manual' })
+    assert.equal((await set(id, 'yolo', 'on')).result.value, '1')
+    assert.deepEqual(await shown(id), { yolo: true, mode: 'yolo' })
+    assert.equal((await prompt(id)).under, 'danger-full-access')
+    assert.equal((await set(id, 'yolo', 'off')).result.value, '0')
+    assert.equal((await prompt(id)).under, 'workspace-write')
+    assert.deepEqual(await shown(id), { yolo: false, mode: 'manual' })
+  })
+})
+
+test('a new chat applies its choice once, so a later desktop change stands', async () => {
+  await withChat(async ({ harness, host, set, newChat, prompt }) => {
+    const id = await newChat()
+    await set(id, 'yolo', 'on')
+    assert.equal((await prompt(id)).under, 'danger-full-access')
+    const { drafts } = JSON.parse(readFileSync(join(harness.dir, 'hermes-drafts.json'), 'utf8'))
+    await host.setSessionPermission(drafts.find(draft => draft.id === id).backendId, 'workspace-write')
+    assert.equal((await prompt(id)).under, 'workspace-write')
+  })
+})
+
+test('a later choice on a new chat replaces the earlier one', async () => {
+  await withChat(async ({ set, newChat, prompt }) => {
+    const id = await newChat()
+    await set(id, 'yolo', 'on')
+    await set(id, 'approvals.mode', 'manual')
+    assert.equal((await prompt(id)).under, 'workspace-write')
+  })
+})
+
+test('Smart is refused without Auto review and leaves the chat usable', async () => {
+  await withChat(async ({ host, set, shown, newChat, prompt }) => {
+    const id = await newChat()
+    for (const chat of [id, 'sess-mock']) {
+      const refused = await set(chat, 'approvals.mode', 'smart')
+      assert.equal(refused.error.code, -32000)
+      assert.match(refused.error.message, /Auto review/)
+      assert.deepEqual(await shown(chat), { yolo: false, mode: 'manual' })
+    }
+    assert.equal((await prompt(id)).under, 'workspace-write')
+    host.permissionPresets.push('auto')
+    const other = await newChat()
+    assert.equal((await set(other, 'approvals.mode', 'smart')).result.value, 'smart')
+    assert.equal((await prompt(other)).under, 'auto')
+  })
+})
+
+test('a new chat sends nothing until its chosen mode applies, and another mode recovers it', async () => {
+  await withChat(async ({ host, socket, set, shown, newChat, prompt }) => {
+    host.permissionPresets.push('auto')
+    const id = await newChat()
+    await set(id, 'approvals.mode', 'smart')
+    // Auto review is unloaded between the choice and the first prompt.
+    host.permissionPresets.pop()
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const failed = await prompt(id)
+      assert.equal(failed.reply.error.code, -32000)
+      assert.equal(failed.under, undefined)
+      assert.deepEqual(await shown(id), { yolo: false, mode: 'smart' })
+    }
+    // /goal starts work too, so it waits for the same choice.
+    const goal = await socket.call('command.dispatch', { session_id: id, name: 'goal', arg: 'ship it' })
+    assert.equal(goal.error.code, -32000)
+
+    assert.equal((await set(id, 'approvals.mode', 'manual')).result.value, 'manual')
+    assert.equal((await prompt(id)).under, 'workspace-write')
+  })
+})
+
+test('an unreadable permission is shown as unknown, never as Manual', async () => {
+  await withChat(async ({ host, socket, set, shown, newChat, prompt }) => {
+    await set('sess-mock', 'yolo', 'on')
+    host.sessionPermission = async () => { throw new Error('projection unavailable') }
+    assert.deepEqual(await shown('sess-mock'), { yolo: undefined, mode: 'unknown' })
+    await prompt('sess-mock')
+    const started = eventsOf(socket, 'session.info', 'sess-mock').find(frame => frame.params.payload.running === true)
+    assert.equal(started.params.payload.approval_mode, 'unknown')
+    assert.equal('yolo' in started.params.payload, false)
+    // A switch the host cannot confirm is an error, not an echo.
+    host.setSessionPermission = async () => { throw new Error('the switch could not be confirmed') }
+    assert.match((await set('sess-mock', 'approvals.mode', 'manual')).error.message, /could not be confirmed/)
+
+    host.permissionCatalog = async () => { throw new Error('catalog unavailable') }
+    await new Promise(resolve => setTimeout(resolve, 5100))
+    const draft = await newChat()
+    assert.deepEqual(await shown(draft), { yolo: undefined, mode: 'unknown' })
+    assert.equal((await set(draft, 'yolo', 'on')).error.code, -32000)
+  })
+})
+
+test('a branch of a Full access chat reports Full access', async () => {
+  await withChat(async ({ socket, set }) => {
+    await set('sess-mock', 'yolo', 'on')
+    const branch = await socket.call('session.branch', { session_id: 'sess-mock' })
+    assert.equal(branch.result.info.yolo, true)
+    assert.equal(branch.result.info.approval_mode, 'yolo')
+  })
+})
+
+test('a switch made during a turn is not undone by the frame that ends it', async () => {
+  await withChat(async ({ harness, socket, set }) => {
+    await socket.call('session.resume', { session_id: 'sess-mock' })
+    const turn = otherClientTurn(harness.host, 'sess-mock', { turn: 21 })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    turn.start()
+    const infos = () => eventsOf(socket, 'session.info', 'sess-mock').map(frame => frame.params.payload)
+    await waitUntil(() => infos().some(info => info.running === true), 'the other turn was not shown')
+    assert.equal(infos().find(info => info.running === true).approval_mode, 'manual')
+    await set('sess-mock', 'yolo', 'on')
+    turn.end()
+    await waitUntil(() => infos().some(info => info.running === false), 'the other turn did not end')
+    const last = infos().at(-1)
+    assert.equal(last.running, false)
+    assert.equal('yolo' in last, false)
+    assert.equal('approval_mode' in last, false)
+  })
 })

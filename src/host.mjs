@@ -1049,6 +1049,63 @@ export function createDshHost({ ctx, logger = console }) {
     },
 
     /**
+     * The permission preset a session runs under, from its durable projection.
+     *
+     * Reading it does not resume an agent. DSH answers `migration-required`
+     * with cached hints for a log in an older format; a hint is not proof of
+     * the current permission, so it counts as unknown here.
+     * @param {string} sessionId session id.
+     * @returns {Promise<string|undefined>} preset name (`custom` when the knobs match none), undefined when unknown.
+     */
+    async sessionPermission(sessionId) {
+      const value = await invoke('session', 'projections', { request: { sessionId } })
+      if (value?.kind === 'migration-required') return undefined
+      const preset = value?.values?.permissions?.currentValue
+      return typeof preset === 'string' && preset.length > 0 ? preset : undefined
+    },
+
+    /**
+     * The presets a session can switch to now, and the one new sessions get.
+     * Auto review is listed only while its integration is loaded.
+     * @returns {Promise<{presets: string[], defaultPreset: string|undefined}>} catalog.
+     */
+    async permissionCatalog() {
+      const value = await invoke('permissionPresets', 'catalog', {})
+      if (!Array.isArray(value?.options)) throw new Error('permissionPresets/catalog returned no options')
+      return {
+        presets: value.options.map(option => option?.value).filter(name => typeof name === 'string'),
+        defaultPreset: typeof value.defaultPreset === 'string' && value.defaultPreset.length > 0
+          ? value.defaultPreset : undefined,
+      }
+    },
+
+    /**
+     * Switch one session's permission preset and confirm it.
+     *
+     * This is DSH's own `/permission` command, the write path its web client
+     * uses. The `permissionPresets/set` Remote refuses a session that is not
+     * live; the command's agent lookup resumes it. The profile default is not
+     * touched.
+     * @param {string} sessionId session id.
+     * @param {string} preset preset name.
+     * @returns {Promise<string>} the preset read back from the session.
+     */
+    async setSessionPermission(sessionId, preset) {
+      const execution = await this.executeCommand({ sessionId, line: '/permission ' + preset })
+      if (execution === undefined) throw new Error('this host has no /permission command')
+      if (execution.result.kind !== 'success') {
+        throw new Error(execution.result.text || 'the host refused the permission switch')
+      }
+      const current = await this.sessionPermission(sessionId)
+      if (current !== preset) {
+        throw new Error(current === undefined
+          ? 'the switch could not be confirmed'
+          : 'the host still reports ' + current)
+      }
+      return current
+    },
+
+    /**
      * List the schedules the Tasks screen shows.
      * @returns {Promise<object[]>} schedule catalog entries.
      */
