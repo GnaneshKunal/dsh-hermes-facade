@@ -44,6 +44,7 @@ async function boot({ hostCwd, convertAudio, replayRetain, turnRetain } = {}) {
     ...(convertAudio === undefined ? {} : { convertAudio }),
     memoryHome: dir,
     uploadsDir: dir + '-uploads',
+    botsDir: dir + '-bots',
     ...(replayRetain === undefined ? {} : { replayRetain }),
     ...(turnRetain === undefined ? {} : { turnRetain }),
   })
@@ -54,6 +55,7 @@ async function boot({ hostCwd, convertAudio, replayRetain, turnRetain } = {}) {
     gateway,
     dir,
     uploadsDir: dir + '-uploads',
+    botsDir: dir + '-bots',
     base: 'http://127.0.0.1:' + gatewayAddress.port,
     facadeBase: 'http://127.0.0.1:' + address.port,
     password: facade.auth.generatedPassword,
@@ -1007,6 +1009,13 @@ test('bots: create, list, open the Bot Chat, edit, avatar, soul and delete, as R
       // Opening the bot: a hidden "Bot Chat" on its profile, found again by lookup.
       const chat = await socket.call('session.create', { profile: 'pelly', title: 'Bot Chat', hidden: true, follow_profile_config: true, source: 'gui' })
       const chatId = chat.result.session_id
+      // The app names no folder: the chat starts in the bot's own folder, not
+      // DSH's last workspace (a repository the bot has no business in).
+      assert.equal(chat.result.info.cwd, join(harness.dir + '-bots', 'pelly'))
+      assert.equal(statSync(chat.result.info.cwd).isDirectory(), true)
+      const named = await socket.call('session.create', { profile: 'pelly', cwd: harness.dir, source: 'gui' })
+      assert.equal(named.result.info.cwd, harness.dir)
+      await socket.call('session.archive', { session_id: named.result.session_id, profile: 'pelly', archived: true })
       const lookup = await socket.call('session.list', { profile: 'pelly', title: 'Bot Chat', include_hidden: true, limit: 200 })
       assert.equal(lookup.result.sessions.length, 1)
       assert.equal(lookup.result.sessions[0].id, chatId)

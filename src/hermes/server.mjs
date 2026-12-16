@@ -249,9 +249,11 @@ async function readJson(req, maxBytes = MAX_BODY_BYTES) {
  * @param {object} [options.logger] logger.
  * @returns {object} gateway.
  */
-export function createGatewayServer({ config, facadeUrl, facadeAuth, host, convertAudio = convertToWav, memoryHome: memoryHomeOverride, uploadsDir, logger = console, replayRetain, turnRetain }) {
+export function createGatewayServer({ config, facadeUrl, facadeAuth, host, convertAudio = convertToWav, memoryHome: memoryHomeOverride, uploadsDir, botsDir, logger = console, replayRetain, turnRetain }) {
   /** Absolute uploads root shared by image-upload and file.attach. */
   const uploads = uploadsDir ?? join(homedir(), '.hermes-uploads')
+  /** Root of the bots' own working folders, one per bot. */
+  const botFolders = botsDir ?? join(homedir(), '.hermes-bots')
   const installId = ensureInstallId(config.dir)
   const replayEpoch = randomUUID()
   const tickets = createTicketStore({ ttlSeconds: TICKET_TTL_SECONDS })
@@ -573,7 +575,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     })
     : undefined
   const methods = createMethods({
-    backend, hub, runner, requests, sessions, uploadsDir: uploads, host, foreign, bots, bumpRevision, logger,
+    backend, hub, runner, requests, sessions, uploadsDir: uploads, botsDir: botFolders, host, foreign, bots, bumpRevision, logger,
     transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
   })
 
