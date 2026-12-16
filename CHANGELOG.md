@@ -5,6 +5,16 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Security
+
+- **Nothing in the state directory signs anyone in.** A bot asked to reach another
+  bot read `~/.dsh/hermes-facade/secret`, the key that signed every login cookie,
+  and minted a login of its own. Cookies are now random tokens; only their SHA-256
+  and expiry are stored (`sessions.json`, 0600). The listeners' internal token,
+  also a full login, is now random per process and never written. Both old files
+  are deleted on start, so **every phone, watch and browser must sign in again
+  once**. Logout now ends a session on the server, on both listeners.
+
 ### Added
 
 - **`message_agent` (Hermes listener).** When you @mention a bot, Hermex tells the

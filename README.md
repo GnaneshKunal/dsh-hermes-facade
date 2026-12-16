@@ -159,7 +159,7 @@ config:
   gatewayLanHost: auto      # also bind Wi-Fi LAN + Tailscale IPv4 (plain HTTP)
 ```
 
-Both listeners share the password file, the cookie secret and the state directory.
+Both listeners share the password file, the signed-in sessions and the state directory.
 
 **Redde** (iOS, App Store) works on the same listener: add the server as a **Hermes Dashboard**
 with the `:9121` (or `:9444` serve) address and the facade password; the username is not checked.
@@ -295,7 +295,9 @@ throws: a full disk or an unwritable directory cannot break a request.
 
 * binds 127.0.0.1 only; reachable solely through the serve rule you add
 * password: scrypt, constant-time compare, 5 attempts / 15 min per address
-* cookie: HMAC-signed, HttpOnly, SameSite=Lax, Secure when served over TLS
+* cookie: a random token; only its SHA-256 is stored (`sessions.json`, 0600), so the
+  state directory holds nothing that signs anyone in. HttpOnly, SameSite=Lax, Secure
+  when served over TLS; logout ends it on the server
 * the facade acts as an owner peer inside dsh, so remote-access rules do not
   apply; the cookie is the boundary. Do not widen the bind address.
 

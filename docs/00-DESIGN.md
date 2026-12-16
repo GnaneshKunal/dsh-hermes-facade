@@ -47,7 +47,7 @@ Accepted and tracked in §7.
  dsh-hermes-facade   (a DSH host plugin, in-process with dsh web)
    ├── node:http listener on 127.0.0.1:9120  ← own port, NOT :3080
    │     /health, /api/*  (REST + SSE)
-   ├── auth: password file → scrypt verify → HMAC-signed cookie
+   ├── auth: password file → scrypt verify → random cookie, hash kept
    └── host adapter (in-process, no HTTP):
          ctx.connection.createPeer({principal:{kind:'owner'}, interactions:'answer'})
          ctx.typertGateway.invoke({namespace:'session', method:'prompt'|'list'|…, peer})
@@ -187,7 +187,7 @@ turn silently. We always answer `{"pending":null}`.
 * Password stored **hashed** (scrypt) in `~/.dsh/hermes-facade/password`; generated on first run,
   readable only by the user, printed once so it can be typed into the app.
 * Login rate-limited (5 per 15 min per IP). Constant-time compare.
-* Session cookie: `hermes_session=<payload>.<hmac>`, HttpOnly, SameSite=Lax, Secure when served
+* Session cookie: `hermes_session=<random token>` (only its SHA-256 is stored), HttpOnly, SameSite=Lax, Secure when served
   over HTTPS (drop Secure on loopback so `curl` tests keep the cookie).
 * Bound to `127.0.0.1` only. Never `0.0.0.0`.
 * Exposed **tailnet-only** via `tailscale serve --https=9443`. Never Funnel.

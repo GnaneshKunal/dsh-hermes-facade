@@ -1065,6 +1065,20 @@ test('bots: create, list, open the Bot Chat, edit, avatar, soul and delete, as R
   }
 })
 
+test('Hermes logout ends the session on the server', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    assert.equal((await api(harness.base, '/api/auth/ws-ticket', { method: 'POST', cookie, body: {} })).status, 200)
+    const out = await fetch(harness.base + '/auth/logout', { method: 'POST', headers: { cookie }, redirect: 'manual' })
+    assert.equal(out.status, 302)
+    assert.equal((await api(harness.base, '/api/auth/ws-ticket', { method: 'POST', cookie, body: {} })).status, 401)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('message_agent: a chat messages a bot, the bot answers back, and nothing else gets through', async () => {
   const harness = await boot()
   try {

@@ -5,9 +5,9 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { join } from 'node:path'
 
 /** Default loopback port. */
 export const DEFAULT_PORT = 9120
@@ -78,9 +78,10 @@ export function resolveConfig(raw = {}) {
     // listener; it inherits lanHost unless set, and 'off' forces loopback-only.
     gatewayLanHost,
     // Shared secret the two listeners use to talk to each other over loopback.
-    // Never leaves the machine: the gateway forwards to the facade with it
+    // Both run in this process, so it lives in memory only: a file an agent
+    // could read was a full login. The gateway forwards to the facade with it
     // instead of replaying the phone's cookie.
-    internalToken: ensureSecret(join(dir, 'internal.token')),
+    internalToken: processToken(join(dir, 'internal.token')),
     tokenTtlSeconds: Number.isSafeInteger(raw.tokenTtlSeconds) && raw.tokenTtlSeconds > 0
       ? raw.tokenTtlSeconds
       : 30 * 24 * 60 * 60,
@@ -133,16 +134,11 @@ export function readOptional(path) {
 }
 
 /**
- * Ensure a 0600 random hex secret exists.
- * @param {string} path secret path.
- * @returns {string} secret.
+ * A random token for this process, never written; an old file is deleted.
+ * @param {string} legacyPath where earlier versions kept it.
+ * @returns {string} token.
  */
-export function ensureSecret(path) {
-  const existing = readOptional(path)
-  if (typeof existing === 'string' && existing.trim().length >= 32) return existing.trim()
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const secret = randomBytes(32).toString('hex')
-  writeFileSync(path, secret + '\n', { mode: 0o600 })
-  try { chmodSync(path, 0o600) } catch { /* best effort */ }
-  return secret
+export function processToken(legacyPath) {
+  try { rmSync(legacyPath, { force: true }) } catch { /* best effort */ }
+  return randomBytes(32).toString('hex')
 }
