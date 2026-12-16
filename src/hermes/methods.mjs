@@ -185,7 +185,7 @@ function projectOf(workspace) {
  * @param {object} [options.logger] logger.
  * @returns {{dispatch: Function, unavailable: Set<string>}} methods.
  */
-export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, host, foreign, bots, bumpRevision = () => {}, transcript, logger = console }) {
+export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, botsDir, host, foreign, bots, bumpRevision = () => {}, transcript, logger = console }) {
   const unavailable = new Set()
   /** Bot profiles; a gateway built without a bot store has only the main profile. */
   const profiles = bots === undefined ? undefined : createProfileMethods({ bots, sessions, host, listSessions: rawRows })
@@ -541,6 +541,21 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
   }
 
   /**
+   * The working folder a bot's chat starts in when the app names none: the
+   * bot's own folder under `botsDir`, made on first use. A bot never inherits
+   * DSH's last workspace, which is whatever repository was used last and would
+   * hand the bot that repository's files.
+   * @param {string} name bot name (already checked by the bot store).
+   * @returns {Promise<string|undefined>} folder, or undefined without a botsDir.
+   */
+  async function botWorkspace(name) {
+    if (typeof botsDir !== 'string' || botsDir.length === 0) return undefined
+    const folder = join(botsDir, name)
+    await mkdir(folder, { recursive: true, mode: 0o700 })
+    return folder
+  }
+
+  /**
    * The info block for a draft (a chat whose DSH session does not exist yet).
    * @param {object} draft draft record.
    * @param {object} defaults catalog/reasoning defaults.
@@ -775,8 +790,10 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // bot's soul, and starts on the bot's model.
         const profile = profileParam(p.profile)
         const bot = profile === PROFILE_NAME ? undefined : bots?.get(profile)
+        // A bot with no folder named gets its own folder, never DSH's last one.
+        const fallbackCwd = profile === PROFILE_NAME ? await defaultWorkspace() : await botWorkspace(profile)
         const draft = sessions.createDraft({
-          cwd: requestedCwd ?? await defaultWorkspace(),
+          cwd: requestedCwd ?? fallbackCwd,
           ...(profile !== PROFILE_NAME ? { profile } : {}),
           hidden: p.hidden === true,
         })

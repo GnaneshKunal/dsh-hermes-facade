@@ -5,6 +5,15 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Fixed
+
+- **A bot's chat starts in the bot's own folder (Hermes listener).** Redde and Hermex
+  name no folder when they open a bot, so its chat used to start in DSH's last
+  workspace, which is whatever repository was open last. Such a chat now starts in
+  `~/.hermes-bots/<bot>`, made on first use (0700). A folder the app does name is
+  still used, and ordinary chats are unchanged. DSH cannot move an existing chat, so
+  an old bot chat keeps its folder until Start Fresh.
+
 ## [0.4.0] - 2026-12-16
 
 Includes a catch-up with Hermex 2.2–2.5 on the Hermes listener (`:9121`), checked against
