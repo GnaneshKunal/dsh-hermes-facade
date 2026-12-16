@@ -159,7 +159,7 @@ through the durable parent address.
 | Reasoning effort | `config.set` `reasoning` | **WORKS** | applied through the facade; the reply carries the effective level | — |
 | Model switch | `config.set` `model` | **WORKS** | applied through `session/selectModel`; drafts remember it | — |
 | Fast mode | `config.set` `fast` | **-32000** | refused with a key-level error, so the chip reverts instead of showing a false state | needs a DSH fast-mode primitive |
-| YOLO / approvals mode | `config.set` `yolo`, `approvals.mode` | **-32000** | both are refused with a key-level error, so the switches revert instead of showing a state the host never stored | yes (approval policy) |
+| YOLO / approvals mode | `config.set` `yolo`, `approvals.mode` | **WORKS** (per chat) | both switch the chat's DSH permission preset through `/permission` and answer after reading it back: manual `workspace-write`, smart `auto` (refused unless Auto review is loaded), off and YOLO `danger-full-access`. `session.info` carries the preset as `yolo` + `approval_mode`; Full access reports mode `yolo`, because Hermex locks its YOLO switch on when the mode is `off`. The DSH default is never written | — |
 | Personality | `config.set` `personality` | **-32000** | the picker errors; DSH has agent presets, not personalities | maybe: map to presets |
 | Commands | `commands.catalog` | **WORKS** | slash commands as pairs + canon; the host-only `/goal` row carries its argument hint | no categories/skills half |
 | Slash execution / completion | `complete.slash`, `command.dispatch`, `slash.exec`, `complete.path` | **PARTIAL** | `command.dispatch` now executes a real host command and returns `{type:'exec',output}`; `/goal` is translated to DSH's grammar (`done`/`stop` → clear; `wait`/`gate`/`draft`/`unwait` refused). `complete.slash` and `complete.path` (autocomplete/`@path`) remain `-32601` | completion needs a DSH RPC; command execution works |
@@ -233,7 +233,7 @@ capability probes, so an absent backend shows the screen's own error. Kanban is 
 | Dictation | 404 | STT works over `speech/transcribe` (m4a → canonical WAV); TTS still 404 |
 | Kanban | stub | 404, "unavailable" |
 | Attachments | works | image + document upload; image reaches the model natively and keeps its transcript chip, document by path |
-| YOLO | POST reports false | refused with a key-level error (honest) |
+| YOLO / approvals mode | POST reports false | shows and switches the chat's DSH permission preset |
 | `@path` completion | n/a | `complete.path` -32601 |
 
 ---
@@ -266,7 +266,7 @@ answers a plain 404 instead of "Session not found" (`/search` now works), `sourc
 requests are gated on `client.capabilities` (and a raw JSON-RPC answer withdraws the frame), the login rate limit
 keys on the forwarded client rather than the shared proxy address, an empty prompt no longer promotes a draft, two
 concurrent submits share one session and run in order, `session.info` falls back to the catalog default when the
-session names no model, and Fast/yolo are refused instead of echoed. What remains:
+session names no model, and Fast is refused instead of echoed (YOLO was refused too until it was mapped to DSH's permission presets). What remains:
 
 1. **Git writes depend on the local git setup.** Stage/unstage/revert, commit, push and branch switch are
    wired, but push needs an `origin`/upstream and non-interactive credentials (`GIT_TERMINAL_PROMPT=0`), commit
@@ -280,8 +280,9 @@ session names no model, and Fast/yolo are refused instead of echoed. What remain
 4. **Session list rows lack `preview`** because DSH's session list carries no first-prompt text; the title is a
    different field (see [08-upstream-gaps.md](08-upstream-gaps.md)). The WS `session.list` rows are the same shape as REST.
 5. **Event rings are 5000 per session with no session/byte cap**, and `forget()` is never called. An **active turn pins its first event** (up to 20,000 events), so a cursor inside the turn replays contiguously however long it runs; after settle the ring trims back to the quiet 5000. A cursor **before** the turn start, a cold open (cursor 0), or a runtime/epoch change still answers `truncated` and the Hermex client rebuilds from the persisted transcript, which does not contain in-flight rows. A turn over 20,000 events falls back to honest truncation.
-6. **`personality` and `approvals.mode`** answer key-level errors by design (DSH has presets, not personalities,
-   and no yolo policy); the controls hide/revert rather than lie.
+6. **`personality`** answers a key-level error by design (DSH has agent presets, not personalities). **`approvals.mode`**
+   covers one chat, not the Profile the app names, and a switch made on the desktop reaches an open chat only with its
+   next turn or attach.
 7. **No `ping`, `gateway.capabilities`, `session.history`, `session.status`, `session.usage`, `approval.pending`,
    `approval.received` or `session.archive`** — none is in 2.0.1's `HermesCall`, so they are not blocking; they are
    listed because an older or newer client could send them.

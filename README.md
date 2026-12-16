@@ -175,6 +175,7 @@ and add it in Hermex as its own server.
 | chat start / SSE stream / cancel / stream status | full; a failed or cancelled turn ends the stream with `error`/`cancel` instead of `done`; the Legacy start body's `profile` is ignored (attachments are staged on the Hermes listener) |
 | token deltas, thinking, tool cards | full: live and reloaded transcripts carry tool results, error verdicts and durations |
 | approvals (once / session / always / deny) | full: a reconnect keeps command/description, expired prompts answer `409 {"stale":true}` and are retracted. `session`/`always` are standing grants keyed by tool name (no command-pattern allowlist) |
+| permission mode on the Hermes listener (Manual / Smart / Off, YOLO) | per chat: shows the DSH permission preset and switches it through `/permission`; the DSH default is never changed, whatever the app's "All chats in this Profile" heading says. Smart needs DSH's Auto review. YOLO off returns to the DSH default, or to asking when that default is Full access |
 | clarifications / agent questions | full: live and re-attached cards carry `question`/`choices_offered` and answer correctly |
 | reasoning effort | full: levels come from the model catalog |
 | model picker | full: applied through `session/selectModel`; the catalog id/provider is resolved and the reasoning effort carried over |

@@ -11,6 +11,7 @@
  */
 
 import { DEFAULT_INTERACTION_TIMEOUT_MS } from '../config.mjs'
+import { approvalInfoOf, readPreset, withoutApprovals } from './approvals.mjs'
 import { publishSessionsChanged } from './events.mjs'
 import { TERMINAL_BACKEND } from './protocol.mjs'
 import { usageOf } from './shapes.mjs'
@@ -45,9 +46,10 @@ function jsonOf(data) {
  *
  * @param {object} backend facade client.
  * @param {string} sessionId session id.
+ * @param {object} [host] host adapter, for the permission preset.
  * @returns {Promise<object>} info fields without `running`.
  */
-export async function infoPayload(backend, sessionId) {
+export async function infoPayload(backend, sessionId, host) {
   // The Files/Git entries appear only when the host names a local backend.
   const info = { session_id: sessionId, terminal_backend: TERMINAL_BACKEND }
   try {
@@ -80,6 +82,7 @@ export async function infoPayload(backend, sessionId) {
     const effort = reasoning.json?.effective_effort ?? reasoning.json?.effort
     if (typeof effort === 'string' && effort.length > 0) info.reasoning_effort = effort
   } catch { /* the effort is advisory */ }
+  Object.assign(info, approvalInfoOf(await readPreset(host, sessionId)))
   return info
 }
 
@@ -89,6 +92,7 @@ export async function infoPayload(backend, sessionId) {
  * @param {object} options.backend facade client.
  * @param {object} options.hub event hub.
  * @param {Function} options.requestClient reverse-request sender.
+ * @param {object} [options.host] host adapter, for the permission preset.
  * @param {(sessionId: string) => string} [options.resolveBackendSession] client id -> DSH id.
  * @param {(sessionId: string) => void} [options.onSettled] called when a turn settles.
  * @param {(sessionId: string) => boolean} [options.externalBusy] whether a turn
@@ -103,6 +107,7 @@ export function createTurnRunner({
   backend,
   hub,
   requestClient,
+  host,
   resolveBackendSession = id => id,
   onSettled,
   externalBusy = () => false,
@@ -280,7 +285,7 @@ export function createTurnRunner({
         throw new Error(String(detail))
       }
       const controller = new AbortController()
-      const info = await infoPayload(backend, backendSessionId)
+      const info = await infoPayload(backend, backendSessionId, host)
       // The phone holds the draft id for this chat; every frame speaks it.
       info.session_id = sessionId
       const wasRunning = active.has(sessionId)
@@ -295,7 +300,7 @@ export function createTurnRunner({
       // started so its row shows Working without waiting for its poll.
       publishSessionsChanged(hub)
       emit('message.start', { role: 'assistant' }, sessionId)
-      void pump(sessionId, streamId, controller, info)
+      void pump(sessionId, streamId, controller, withoutApprovals(info))
       // The client turns the reply's status into the send's outcome: only
       // "streaming" (this send started the turn) and "queued" (a turn was already
       // running) count as accepted. Anything else rolls the optimistic message

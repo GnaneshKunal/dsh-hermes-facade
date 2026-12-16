@@ -52,6 +52,7 @@
  * @module dsh-hermes-facade/src/hermes/foreign
  */
 
+import { withoutApprovals } from './approvals.mjs'
 import { normaliseEvent } from '../map.mjs'
 import { publishSessionsChanged } from './events.mjs'
 import { usageOf } from './shapes.mjs'
@@ -269,6 +270,7 @@ export function createForeignTurns({
       hub.publish('session.info', { ...turn.info, session_id: id, running: true, turn_started_at: turn.startedAt }, id)
       hub.publish('message.start', { role: 'assistant', turn_id: turnId }, id)
     }
+    turn.info = withoutApprovals(turn.info)
     publishSessionsChanged(hub)
   }
 
@@ -294,6 +296,7 @@ export function createForeignTurns({
       hub.beginTurn?.(id)
       hub.publish('session.info', { ...turn.info, session_id: id, running: true, turn_started_at: turn.startedAt }, id)
     }
+    turn.info = withoutApprovals(turn.info)
     publishSessionsChanged(hub)
   }
 
