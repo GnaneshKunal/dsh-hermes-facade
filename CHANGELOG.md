@@ -27,11 +27,12 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   the gateway instead.
 - **Fast through dsh-openrouter-plus (Hermes listener).** With
   [dsh-openrouter-plus](https://github.com/GnaneshKunal/dsh-openrouter-plus) installed,
-  `config.set fast` sets the chat's routing preset on the relay that carries its
+  `config.set fast` takes Hermes's words (`fast`/`normal` from Hermex's picker, or
+  `on`/`off`, `toggle`, `status`) and sets the chat's routing preset on the relay that carries its
   provider: **Fastest · standard price** by default, or **Fastest · any price** with
   `fastPreset: fastest`. Off clears only a Fast preset, so Priority or Flex chosen on
   the desktop stays. A new chat applies it before its first prompt. `session.info`
-  carries `fast` when the relay can say. Without the plugin, or on a provider it does
+  carries `fast` and `service_tier` when the relay can say. Without the plugin, or on a provider it does
   not route, Fast is still refused, and the message now says what to install.
 - **Discover always offers dsh-openrouter-plus.** It installs from its repository when
   no configured index lists it; an index entry of that name wins.

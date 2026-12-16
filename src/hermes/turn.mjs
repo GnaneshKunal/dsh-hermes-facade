@@ -85,8 +85,18 @@ export async function infoPayload(backend, sessionId, host, fast) {
   } catch { /* the effort is advisory */ }
   Object.assign(info, approvalInfoOf(await readPreset(host, sessionId)))
   const on = await fast?.read(sessionId, info.provider)
-  if (typeof on === 'boolean') info.fast = on
+  if (typeof on === 'boolean') Object.assign(info, fastInfoOf(on))
   return info
+}
+
+/**
+ * Fast as Hermes reports it: the switch and the tier behind it
+ * (`priority` when on, empty for normal).
+ * @param {boolean} on whether Fast is on.
+ * @returns {{fast: boolean, service_tier: string}} info fields.
+ */
+export function fastInfoOf(on) {
+  return { fast: on, service_tier: on ? 'priority' : '' }
 }
 
 /**

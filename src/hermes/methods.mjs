@@ -17,7 +17,15 @@ import { basename, join, sep } from 'node:path'
 import { approvalInfoOf, ASK_PRESET, AUTO_PRESET, FULL_ACCESS_PRESET, presetForMode, readPreset } from './approvals.mjs'
 import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
 import { FastUnavailable, OPENROUTER_PLUS_HINT } from './fast.mjs'
-import { infoPayload } from './turn.mjs'
+
+/** Hermes's /fast words, mapped to what the facade does with each. */
+const FAST_WORDS = {
+  fast: 'fast', on: 'fast', priority: 'fast', 1: 'fast', true: 'fast',
+  normal: 'normal', off: 'normal', default: 'normal', standard: 'normal', none: 'normal', 0: 'normal', false: 'normal',
+  '': 'toggle', toggle: 'toggle', status: 'status',
+  ultrafast: 'ultrafast', ultra: 'ultrafast', auto: 'auto', cold: 'cold',
+}
+import { fastInfoOf, infoPayload } from './turn.mjs'
 import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
 import { BOT_CHAT_TITLE, createProfileMethods } from './profiles.mjs'
@@ -463,6 +471,21 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
   }
 
   /**
+   * Whether Fast is on for one chat now: a draft's remembered choice, else
+   * the relay's preset. Unknown reads as off, as Hermes reads no tier.
+   * @param {string} sessionId client or DSH id.
+   * @returns {Promise<boolean>} current state.
+   */
+  async function fastStateOf(sessionId) {
+    if (isUnpromoted(sessionId)) return sessions.ownerOf(sessionId)?.fast === true
+    try {
+      return (await fast.read(sessions.resolve(sessionId), await providerOf(sessionId))) === true
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * Apply a draft's Fast choice once it has a DSH session, before its first
    * prompt runs. Off needs no write: a new session starts on the default.
    * @param {string} sessionId client id of a promoted chat.
@@ -644,7 +667,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       ...(typeof provider === 'string' && provider.length > 0 ? { provider } : {}),
       ...(typeof effort === 'string' && effort.length > 0 ? { reasoning_effort: effort } : {}),
       ...approvalInfoOf(draft.permission ?? defaults.permission),
-      ...(typeof draft.fast === 'boolean' ? { fast: draft.fast } : {}),
+      ...(typeof draft.fast === 'boolean' ? fastInfoOf(draft.fast) : {}),
       terminal_backend: TERMINAL_BACKEND,
     }
   }
@@ -1302,13 +1325,26 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // where an echoed success would show a state nothing stored.
         if (key === 'fast') {
           if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
-          const enabled = ['on', '1', 'true'].includes(value)
-          if (!enabled && !['off', '0', 'false'].includes(value)) throw rpcError(-32602, 'fast takes on or off')
+          // Hermes's words: pickers send fast or normal, /fast may send on,
+          // off, toggle, status or nothing. The reply names the mode as
+          // Hermes does, fast or normal.
+          const word = value.trim().toLowerCase()
+          const mode = Object.hasOwn(FAST_WORDS, word) ? FAST_WORDS[word] : undefined
+          if (mode === undefined) throw rpcError(-32602, 'unknown fast mode: ' + value)
           if (fast === undefined) {
             throw rpcError(-32000, 'config.set fast is not supported by DeepSeek Harness. ' + OPENROUTER_PLUS_HINT)
           }
+          if (mode === 'ultrafast' || mode === 'auto' || mode === 'cold') {
+            throw rpcError(-32000, mode + ' mode is not available here: dsh-openrouter-plus offers Fast on or off.')
+          }
+          let enabled = mode === 'fast'
+          if (mode === 'status' || mode === 'toggle') {
+            const current = await fastStateOf(sessionId)
+            if (mode === 'status') return { ok: true, key, scope: 'session', value: current ? 'fast' : 'normal' }
+            enabled = !current
+          }
           await switchFast(sessionId, enabled)
-          return { ok: true, key, scope: 'session', value, confirm_required: false, deferred: false }
+          return { ok: true, key, scope: 'session', value: enabled ? 'fast' : 'normal', confirm_required: false, deferred: false }
         }
         if (key === 'yolo') {
           if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
