@@ -116,6 +116,7 @@ const KEY = '@acme/dsh-acme'
 function row(fields) {
   return {
     key: fields.key,
+    catalog_name: fields.key,
     name: fields.name,
     version: fields.version,
     description: fields.description,
@@ -458,12 +459,10 @@ test('plugins.manage list answers the bundle inventory as Hermex rows', async ()
       user_count: 3,
       bundled_count: 1,
     })
-    // Hermex has no catalog tier, version or name for a plugin; sending them
-    // would leave the screen rendering fields DSH never fills.
+    // DSH has no catalog tier or version for an installed plugin.
     for (const listed of reply.result.plugins) {
       assert.equal('catalog_tier' in listed, false)
       assert.equal('catalog_version' in listed, false)
-      assert.equal('catalog_name' in listed, false)
     }
   })
 })
@@ -821,26 +820,37 @@ test('plugins.manage forwards a failed update as 5026 in the host wording', asyn
   })
 })
 
-test('plugins.manage refuses install, remove and settings with 5026', async () => {
+test('the Discover catalog is served signed in, compressed, and honest about what is missing', async () => {
   await withSocket(async (socket, harness) => {
-    const stub = bundleStub({ bundles: [structuredClone(PROFILE_BUNDLE)] })
-    harness.host.plugins = stub.surface
-    for (const action of ['install', 'remove', 'settings']) {
-      const params = action === 'install'
-        ? { action, profile: 'default', name: '@acme/dsh-acme' }
-        : { action, profile: 'default', key: KEY }
-      const reply = await socket.call('plugins.manage', params)
-      assert.equal(reply.result, undefined, action + ' must not answer a result')
-      assert.equal(reply.error.code, 5026, action + ' must be refused')
-      // The refusal names the action and the only path DSH supports for it.
-      assert.ok(
-        reply.error.message.startsWith('plugins.manage ' + action + ' cannot be done from the phone'),
-        action + ' must name itself and the phone',
-      )
-      assert.match(reply.error.message, /"dsh plugin" command/, action + ' must name the supported path')
+    const path = '/api/dashboard/plugins/catalog'
+    const { surface } = bundleStub({ bundles: [] })
+    harness.host.plugins = surface
+    assert.equal((await api(harness.base, path)).status, 401)
+    const cookie = await signIn(harness.base, harness.password)
+
+    surface.marketIndexes = async () => undefined
+    assert.equal((await api(harness.base, path, { cookie })).status, 404, 'no plugin market')
+
+    surface.marketIndexes = async () => [{ url: 'a' }]
+    surface.marketSearch = async () => { throw new Error('unreachable') }
+    assert.equal((await api(harness.base, path, { cookie })).status, 502, 'no readable index')
+
+    surface.marketSearch = async () => ({
+      entries: [{ name: KEY, defaultVersion: '1.0.0', versions: [{ version: '1.0.0' }] }], fetchedAt: 1, nextOffset: null,
+    })
+    for (const encoding of ['gzip', 'identity']) {
+      const reply = await api(harness.base, path, { cookie, headers: { 'accept-encoding': encoding } })
+      assert.equal(reply.headers.get('content-encoding'), encoding === 'gzip' ? 'gzip' : null)
+      assert.deepEqual(reply.json.entries.map(entry => entry.name), [KEY])
     }
-    assert.deepEqual(stub.state.setBundleEnabledCalls, [], 'a lifecycle action must not reach the switch')
-    assert.deepEqual(stub.state.listVersionsCalls, [], 'a lifecycle action must not reach the registry')
+  })
+})
+
+test('plugins.manage refuses settings with 5026', async () => {
+  await withSocket(async (socket, harness) => {
+    harness.host.plugins = bundleStub({ bundles: [structuredClone(PROFILE_BUNDLE)] }).surface
+    const reply = await socket.call('plugins.manage', { action: 'settings', profile: 'default', key: KEY })
+    assert.equal(reply.error.code, 5026)
   })
 })
 

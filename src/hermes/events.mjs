@@ -1,8 +1,9 @@
 /**
  * In-memory event fan-out for the gateway socket.
  *
- * Hermes multiplexes every session's events onto one WebSocket and each screen
- * admits only its own session. Sequence numbers are per session and contiguous
+ * Hermes multiplexes its sessions' events onto one WebSocket and each screen
+ * admits only its own session. A socket is sent the sessions it has named, not
+ * every session on the host. Sequence numbers are per session and contiguous
  * from 1: a returning client calls session.events.since with its cursor and the
  * reply must have no hole, or it throws the screen away and rebuilds.
  *
@@ -29,6 +30,15 @@ const DEFAULT_RETAIN = 5000
  * (about 1300 frames); the pin is released as soon as the turn settles.
  */
 const DEFAULT_TURN_RETAIN = 20000
+
+/** Most sessions one socket is sent; past it the one named longest ago goes. */
+const MAX_FOLLOWED = 256
+
+/**
+ * Session events every socket gets. A card goes to every client that can
+ * answer it, so its withdrawal has to reach the same ones.
+ */
+const ALWAYS_SENT = new Set(['request.cancel'])
 
 /**
  * The live-session list refresh event.
@@ -88,17 +98,22 @@ export function publishSessionsChanged(hub) {
  * @param {(sessionId: string) => string} [options.epochOf] per-session replay epoch.
  * @param {number} [options.retain] ring size per session while no turn is in flight.
  * @param {number} [options.turnRetain] most events one active turn may pin.
+ * @param {string} [options.scope] `open` sends a socket the sessions it named,
+ *   `all` sends every socket everything.
  * @returns {object} hub.
  */
 export function createEventHub({
   epochOf = () => 'epoch-1',
   retain = DEFAULT_RETAIN,
   turnRetain = DEFAULT_TURN_RETAIN,
+  scope = 'open',
 } = {}) {
   const sequences = new Map()
   const pendingSince = new Map()
   const rings = new Map()
   const connections = new Set()
+  /** connection -> session ids it named, least recent first. */
+  const followed = new WeakMap()
   /** session id -> first seq of the turn in flight, the replay floor it pins. */
   const turnFloors = new Map()
   // A turn ceiling below the quiet window would silently disable the guarantee,
@@ -141,7 +156,22 @@ export function createEventHub({
   }
 
   /**
-   * Publish one event to every open socket and the session ring.
+   * Send a connection this session's events from now on.
+   * @param {object} connection websocket connection.
+   * @param {unknown} sessionId session id the client named.
+   * @returns {void}
+   */
+  function follow(connection, sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return
+    let ids = followed.get(connection)
+    if (ids === undefined) { ids = new Set(); followed.set(connection, ids) }
+    ids.delete(sessionId)
+    ids.add(sessionId)
+    if (ids.size > MAX_FOLLOWED) ids.delete(ids.values().next().value)
+  }
+
+  /**
+   * Publish one event to the sockets it concerns and the session ring.
    * @param {string} type event type.
    * @param {object} payload payload.
    * @param {string} [sessionId] owning session.
@@ -163,6 +193,7 @@ export function createEventHub({
     ring.push(eventParams(type, seq, payload, sessionId))
     trim(ring, turnFloors.get(sessionId))
     for (const connection of connections) {
+      if (scope !== 'all' && !ALWAYS_SENT.has(type) && followed.get(connection)?.has(sessionId) !== true) continue
       try { connection.sendJson(frame) } catch { connections.delete(connection) }
     }
     return { frame, seq }
@@ -247,5 +278,5 @@ export function createEventHub({
     turnFloors.delete(sessionId)
   }
 
-  return { attach, publish, since, head, beginTurn, endTurn, turnFloor, forget, connections, pendingSince }
+  return { attach, follow, publish, since, head, beginTurn, endTurn, turnFloor, forget, connections, pendingSince }
 }

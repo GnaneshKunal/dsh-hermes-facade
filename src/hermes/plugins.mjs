@@ -29,7 +29,31 @@ export const PLUGIN_CODES = Object.freeze({
   refused: 5026,
 })
 
-/** Every action `plugins.manage` can carry; the facade implements list, toggle and update. */
+/** DSH failure codes that need more than their diagnostic to make sense on a phone. */
+const CHANGE_ERRORS = {
+  'already-installed': 'That plugin is already installed. Remove it first to install another copy.',
+  'not-bundle': 'That package is not a DSH plugin.',
+  'incompatible-version': 'That plugin does not run on this DSH version.',
+  'unsupported-platform': 'That plugin does not run on this computer.',
+  'unexpected-package': 'The source delivered a different package or version than the index lists, so DSH undid the install.',
+  'bundle-in-use': 'Another plugin still needs that one.',
+}
+
+/** The names this facade is installed under. Removing it would cut the phone off from the host. */
+const OWN_NAMES = new Set(['dsh-hermes-facade', '@gnanesh/dsh-hermes-facade'])
+
+/**
+ * Why a plugin cannot be removed from the phone.
+ * @param {object} bundle `pluginManager/listBundles` entry.
+ * @returns {string|undefined} reason, undefined when it can be.
+ */
+export function removalRefusalOf(bundle) {
+  if (OWN_NAMES.has(bundle.name)) return 'This plugin is what connects the phone to DSH. Remove it on the host.'
+  if (bundle.removable !== true || bundle.readOnlyReason !== undefined) return 'That plugin comes with DSH, so it can be turned off but not removed.'
+  return undefined
+}
+
+/** Every action `plugins.manage` can carry; the facade implements all but settings. */
 const ACTIONS = ['list', 'toggle', 'install', 'remove', 'update', 'settings']
 
 /** Actions that name one plugin. */
@@ -112,7 +136,7 @@ export function listableBundle(bundle) {
   if (name.length === 0) return false
   if (HIDDEN_BUNDLES.has(name)) return false
   // Nothing is installed under a missing bundle: there is no copy to enable and
-  // no version to replace, and installing is not something the phone can do.
+  // no version to replace; Discover is where the phone installs it.
   if (bundle?.availability === 'missing') return false
   if (bundle?.listedByDefault === false && bundle?.enabled !== true && bundle?.installed !== true) return false
   return true
@@ -138,6 +162,9 @@ export function pluginRowOf(bundle) {
   const installTarget = bundle?.installTarget?.version
   return {
     key,
+    // Discover marks an entry installed by this name; the row's own `name` is a
+    // display title.
+    catalog_name: key,
     // A translated title wins; the package name is the honest fallback when the
     // manifest carries no display text.
     name: localized(meta?.title) || key,
@@ -263,9 +290,8 @@ export function parseManageParams(params) {
       'DeepSeek Harness has one Profile, "' + PROFILE_NAME + '", not "' + profile + '"',
     )
   }
-  // The client sends a key for the four actions that address one listed row;
-  // `install` names a catalog package instead, and the dispatcher refuses it
-  // before that name would matter, so it carries no key here.
+  // The client sends a key for the four actions that address one listed row.
+  // `install` names a catalog package or a repository instead.
   const keyed = KEYED_ACTIONS.has(action)
   const key = keyed ? String(input.key ?? input.name ?? '') : ''
   if (keyed && key.length === 0) {
@@ -274,5 +300,50 @@ export function parseManageParams(params) {
   if (action === 'toggle' && typeof input.enable !== 'boolean') {
     throw pluginError(PLUGIN_CODES.invalidParams, 'plugins.manage toggle needs enable as true or false')
   }
-  return { action, profile, key, enable: input.enable === true }
+  const catalogName = String(input.catalog_name ?? '')
+  const identifier = String(input.identifier ?? '')
+  if (action === 'install' && (catalogName.length === 0) === (identifier.length === 0)) {
+    throw pluginError(PLUGIN_CODES.invalidParams, 'plugins.manage install needs a catalog_name or an identifier')
+  }
+  return {
+    action,
+    profile,
+    key,
+    enable: input.enable === true,
+    ...(action === 'install' ? { catalogName, identifier, ref: String(input.ref ?? ''), replace: input.force === true } : {}),
+  }
+}
+
+/**
+ * Refuse a change DSH did not make, in words the phone can show.
+ * @param {object|undefined} change ChangeResult.
+ * @returns {void}
+ */
+export function assertChanged(change) {
+  // `pendingBuilds` also lists packages an earlier install left waiting.
+  if (change?.packageResult?.kind === 'build-blocked' && change.pendingBuilds?.length > 0) {
+    throw pluginError(PLUGIN_CODES.refused, 'Not installed: ' + change.pendingBuilds.join(', ') +
+      ' wants to run install scripts. Install it from the Plugins page in DSH, where you can allow that.')
+  }
+  if (!['failed', 'cancelled', 'overridden'].includes(change?.application)) return
+  const code = change.error?.code
+  // A failed pnpm run's diagnostic is its whole output; the end says what failed.
+  const diagnostic = change.error?.diagnostic?.trim().slice(-400)
+  throw pluginError(PLUGIN_CODES.refused, CHANGE_ERRORS[code] ?? (diagnostic || (code ?? change.application)))
+}
+
+/**
+ * The reply `plugins.manage` install sends.
+ * @param {object} change ChangeResult of the step that ran.
+ * @param {object|null} row the installed plugin's row.
+ * @param {string} name package name, for when the row could not be read.
+ * @returns {object} reply.
+ */
+export function installReplyOf(change, row, name) {
+  return {
+    ...toggleReplyOf(change, row),
+    plugin_name: name,
+    enabled: row === null ? change.enabled === true : row.status === 'enabled',
+    missing_env: [],
+  }
 }

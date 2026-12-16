@@ -207,24 +207,45 @@ cannot be replaced through this surface. A `listVersions` reply that is `refused
 is `5026` carrying its reason.
 
 Errors: a key that no longer exists is `4020`, malformed params `4021`, an unknown
-Profile `4064`, and `install`/`remove`/`settings` are refused `5026` (`settings`
-because DSH packages declare no settings form; install and remove because the
-`dsh plugin` command / pnpm is the only path). When the host mounts no pluginManager
+Profile `4064`, and `settings` is refused `5026` because DSH packages declare no
+settings form. When the host mounts no pluginManager
 service at all, `plugins.manage` answers `-32601`; only a real capability refusal is
 remembered as "no service", while a transient invocation failure is retried on the
 next call. Hermex 2.1.0's Settings row is unconditional, so that answer becomes its
 "Couldn't Load Plugins" screen and the host reports that it cannot manage plugins
-rather than drawing a broken list. `GET /api/dashboard/plugins/catalog` stays 404,
-so the Discover tab shows the catalogue as unavailable: it is Nous's Hermes plugin
-marketplace (`hermes://plugin/install`, `catalog_tier` official/verified/community),
-while DSH's plugin ecosystem is npm-based and unrelated, so there is nothing honest
-to map it onto yet.
+rather than drawing a broken list.
+
+`GET /api/dashboard/plugins/catalog` is the Discover tab: the plugins of the index
+URLs configured in DSH (Plugins -> Discover), read through DSH's optional plugin
+market (`pluginMarket/search`, `src/hermes/plugin-catalog.mjs`). It is sent whole and
+gzipped, because the app searches what it was sent; a plugin with no version for
+this DSH is left out. `sha` is the version DSH would install and comes back as
+`ref`. `requires_hermes` is empty: the app compares it with a Hermes release. No
+plugin market answers `404`, no configured index an empty catalog, and no readable
+index `502`.
+
+`install` takes `{catalog_name, ref?, enable, force?}` or `{identifier, enable}`.
+
+- A catalog install must match a version in a configured index. DSH is told the exact
+  package and version to expect and undoes the install if anything else arrives.
+- An installed plugin answers `5026` "already exists", on which the app offers
+  Replace (`force`); that goes through `updateBundle`.
+- `identifier` is the app's repository field: `owner/repo`, its GitHub URL, or a
+  scoped npm package. Anything else is refused. There is no version check here.
+- A package that wants to run install scripts is refused. Scripts can only be allowed
+  in DSH.
+
+`remove` uninstalls what the user installed. What DSH ships, and this facade itself,
+are refused.
 
 ### Events
 
 Every event is `{"jsonrpc":"2.0","method":"event","params":{type, seq, session_id, payload}}`
-with **per-session**, contiguous `seq` starting at 1. Screens admit their own
-session only; sequence gaps make the client rebuild from a snapshot, so the ring
+with **per-session**, contiguous `seq` starting at 1. A socket is sent a session's
+events once one of its requests has named that `session_id` (or a reply has, for a
+new chat), so one device does not stream another's chats. `request.cancel` goes to
+every socket, as the cards do. `eventScope: all` sends every socket everything.
+Screens admit their own session only; sequence gaps make the client rebuild from a snapshot, so the ring
 (`src/hermes/events.mjs`) keeps 5000 events per session in the quiet state. An
 **active turn pins its first event** (bounded at 20,000 events), so a cursor
 inside the turn replays contiguously even when the turn is far wider than the

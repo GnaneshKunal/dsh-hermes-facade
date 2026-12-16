@@ -7,6 +7,15 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Added
 
+- **Discover, install and remove plugins (Hermes listener).** Hermex's Discover tab
+  lists the plugins of the indexes configured in DSH, leaving out those this DSH
+  cannot run. `plugins.manage` `install` takes one of them, a GitHub repository or a
+  scoped npm package; `remove` uninstalls what the user installed. DSH undoes a
+  catalog install that delivers another package or version, and install scripts can
+  only be allowed in DSH.
+- **`eventScope`.** A Hermes client now receives the events of the chats it has used
+  on its connection instead of every chat on the host. Cards still reach every
+  client. `eventScope: all` restores the old behaviour.
 - **`interactionTimeoutMs`.** How long an unanswered approval or question waits for
   the phone before the DSH web UI gets it. The default stays ten minutes; `0` keeps
   the card until it is answered or its turn ends.

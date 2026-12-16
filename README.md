@@ -97,6 +97,20 @@ turn ends, and it is still there when the app is reopened. Any other value is th
 wait in milliseconds (at most about 24.8 days). A host restart ends the turn and
 its card either way.
 
+## Which chats a client hears
+
+On the Hermes listener a client receives the events of the chats it has used on that
+connection, so a phone does not stream what a second device is doing. Approvals and
+questions still reach every client. Set `eventScope: all` in the plugin's config row
+to send every client every chat.
+
+## Plugins from the phone
+
+Discover lists the plugins of the indexes configured in DSH under Plugins ->
+Discover; it needs DSH's plugin market bundle. Installing a plugin runs its code on
+this computer, with your user's rights, so treat the phone's password accordingly. A
+package that wants to run install scripts has to be installed in DSH.
+
 ## From a checkout
 
     git clone git@github.com:GnaneshKunal/dsh-hermes-facade.git
@@ -131,7 +145,7 @@ clarifications and export keep one implementation. It covers chat, sessions,
 approvals, clarifications, models, commands, export and the session write
 fence the list's rename/pin/archive actions read first, the read-only in-chat Files browser and the in-chat Git
 menu (reads plus writes), Tasks/cron, Memory (read/write), Skills (read-only), Plugins
-(list/toggle/update of DSH's plugin packages; a git-pinned package and settings are refused), goal
+(list/toggle/update/install/remove of DSH's plugin packages, and Discover over DSH's plugin indexes; plugin settings are refused), goal
 (read/command; no loop/heartbeat), Usage (tokens + cost from `dsh-cost-meter`), chat
 attachments (images + documents) and in-chat Git writes (stage/unstage/revert, commit, push, branch switch); Bots
 and session import are not implemented and answer `-32601` (the app hides those controls). Details, endpoint table and gaps:
@@ -196,7 +210,7 @@ and add it in Hermex as its own server.
 | Goal on the Hermes listener | `/goal` in the slash catalogue and through the host command (`command.dispatch`), a goal snapshot (`session.control.read`) and live `session.control.update`; loop/heartbeat are absent, DSH-only verbs are refused |
 | Dictation on the Hermes listener | `POST /api/audio/transcribe` over DSH `speech/transcribe`: WAV passes through; m4a/mp4/aac is converted to canonical 16 kHz mono WAV (afconvert on macOS, ffmpeg elsewhere); honest 400 when no converter |
 | Skills on the Hermes listener | read-only: DSH's catalogue (newest session) and each skill's body; package-provided skills resolve their `assets/*.md`, pathless ones fall back to the description; the disable toggle is refused |
-| Plugins on the Hermes listener (`plugins.manage`) | list + toggle + update of DSH's plugin packages for the single profile (Hermex 2.1.0's Settings → Server → Plugins): one row per manageable package, filtered the way the desktop screen filters them, so the launch-mode bundles (`dsh-base`, `dsh-headless` and friends) and packages nothing is installed under are not listed (41 rows here, where the old entry view showed 264 internal rows); `key` is the package name, `name` its display title (else the package name), `version` the package version, `description` its display description (else the package manifest's, one line), `source` is `user` when the profile installed it and `bundled` when the installation supplies it, `status` comes from whether the profile selects it, and `update_available` is true for a package DSH can replace from a registry (a git-pinned package updates on the host, so it gets no Update button). Toggle selects or deselects the bundle, and a change answers `restart_required` when DSH defers it to the next start; update installs the newest version that is still a valid bundle and compatible with this DSH, so nothing newer answers ok with `unchanged`. A read-only package, a failed or cancelled change, an overridden one, a git-pinned package (it updates to a commit on the host, not from the phone) and one with no update path are refused `5026`; `settings`, `install` and `remove` are refused `5026` too (packages declare no settings form, and `dsh plugin` / pnpm is the only install path). The Discover catalogue stays 404 because it is Nous's Hermes marketplace, not DSH's npm packages |
+| Plugins on the Hermes listener (`plugins.manage`) | list + toggle + update + install + remove of DSH's plugin packages for the single profile (Hermex 2.1.0's Settings → Server → Plugins): one row per manageable package, filtered the way the desktop screen filters them, so the launch-mode bundles (`dsh-base`, `dsh-headless` and friends) and packages nothing is installed under are not listed (41 rows here, where the old entry view showed 264 internal rows); `key` is the package name, `name` its display title (else the package name), `version` the package version, `description` its display description (else the package manifest's, one line), `source` is `user` when the profile installed it and `bundled` when the installation supplies it, `status` comes from whether the profile selects it, and `update_available` is true for a package DSH can replace from a registry (a git-pinned package updates on the host, so it gets no Update button). Toggle selects or deselects the bundle, and a change answers `restart_required` when DSH defers it to the next start; update installs the newest version that is still a valid bundle and compatible with this DSH, so nothing newer answers ok with `unchanged`. A read-only package, a failed or cancelled change, an overridden one, a git-pinned package (it updates to a commit on the host, not from the phone) and one with no update path are refused `5026`; `settings` is refused `5026` too (packages declare no settings form). Discover, install and remove are described under [Plugins from the phone](#plugins-from-the-phone) |
 | Usage/Insights on the Hermes listener | sessions (archived + subagent), input/output/cache tokens, per-model rows, daily chart; cost from `dsh-cost-meter` (ledger USD), messages ≈0 |
 | Chat attachments on the Hermes listener | images: staged, then sent as a native DSH image part; the app's vision reference stays in the transcript so the chip survives a reload; documents: staged and referenced as `@file:<path>`; both preview through the uploads root |
 | insights (Legacy), kanban | stubbed: screens open empty or unavailable |

@@ -27,6 +27,8 @@
         # how long an unanswered approval or question waits for the phone before
         # the DSH web UI gets it, in ms (default 600000). 0 never hands it over.
         # interactionTimeoutMs: 0
+        # a Hermes client hears the chats it has used; `all` sends it every chat
+        # eventScope: all
         # Hermes-protocol listener (Hermex 2.x "Hermes" server kind): REST +
         # JSON-RPC over a WebSocket, on its own port. It translates to the webui
         # facade above over loopback. Serve it tailnet-only with:

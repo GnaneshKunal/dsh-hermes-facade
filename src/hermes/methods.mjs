@@ -20,7 +20,11 @@ import { infoPayload } from './turn.mjs'
 import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
 import { BOT_CHAT_TITLE, createProfileMethods } from './profiles.mjs'
-import { PLUGIN_CODES, listableBundle, pluginRowOf, pluginsBodyOf, toggleReplyOf, updateReplyOf, parseManageParams } from './plugins.mjs'
+import { catalogVersionOf, installSpecOf } from './plugin-catalog.mjs'
+import {
+  assertChanged, installReplyOf, listableBundle, parseManageParams, PLUGIN_CODES, pluginRowOf, pluginsBodyOf, removalRefusalOf, toggleReplyOf,
+  updateReplyOf,
+} from './plugins.mjs'
 
 /**
  * Build an RPC error with an explicit JSON-RPC code.
@@ -1434,17 +1438,56 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
             }
             return updateReplyOf(update, await readBackRow())
           }
-          case 'install':
-          case 'remove':
+          case 'install': {
+            let change
+            let name
+            if (parsed.identifier.length > 0) {
+              change = await host.plugins.installBundle(installSpecOf(parsed.identifier), { enabled: parsed.enable })
+              name = String(change?.bundle ?? parsed.identifier)
+            } else {
+              name = parsed.catalogName
+              if (await host.plugins.marketIndexes() === undefined) {
+                throw rpcError(PLUGIN_CODES.refused, 'This host does not run the DSH plugin market.')
+              }
+              const version = await catalogVersionOf(host.plugins, name, parsed.ref)
+              const installed = (await host.plugins.listBundles())
+                .find(bundle => bundle?.name === name && bundle.availability !== 'missing')
+              if (installed === undefined) {
+                // `expected` makes DSH undo an install that delivers anything else.
+                change = await host.plugins.installBundle(version.install.spec, {
+                  enabled: parsed.enable,
+                  expected: { name, version: version.version },
+                  ...(version.install.registry === undefined ? {} : { registry: version.install.registry }),
+                })
+              } else if (!parsed.replace) {
+                // The app offers Replace on the words "already exists".
+                throw rpcError(PLUGIN_CODES.refused, name + ' already exists on this host (version ' + String(installed.version ?? 'unknown') + ').')
+              } else if (installed.version === version.version) {
+                change = { changed: false, application: 'applied' }
+              } else if (installed.update === 'registry') {
+                const update = await host.plugins.updateBundle(name, version.version, { registry: version.install.registry ?? null })
+                change = update?.result
+              } else {
+                throw rpcError(PLUGIN_CODES.refused, 'DSH cannot replace the installed copy of ' + name + '. Remove it first.')
+              }
+            }
+            assertChanged(change)
+            const row = await host.plugins.listBundles()
+              .then(after => after.map(pluginRowOf).find(candidate => candidate?.key === name) ?? null)
+              .catch(() => null)
+            return installReplyOf(change ?? {}, row, name)
+          }
+          case 'remove': {
+            const bundle = (await host.plugins.listBundles()).find(candidate => candidate?.name === parsed.key)
+            if (bundle === undefined) throw rpcError(PLUGIN_CODES.missing, 'No plugin on this host has that key')
+            const refusal = removalRefusalOf(bundle)
+            if (refusal !== undefined) throw rpcError(PLUGIN_CODES.refused, refusal)
+            const change = await host.plugins.removeBundle(parsed.key)
+            assertChanged(change)
+            return { ...toggleReplyOf(change, null), name: parsed.key, cleared_memory_provider: false }
+          }
           case 'settings':
-            // DSH owns plugin lifecycle: "dsh plugin add|remove" is the only path
-            // for those, and there is no per-plugin settings form to render. An
-            // update is answered above, for the packages DSH can replace.
-            throw rpcError(
-              PLUGIN_CODES.refused,
-              'plugins.manage ' + parsed.action + ' cannot be done from the phone: DeepSeek Harness installs and ' +
-                'removes plugins through the "dsh plugin" command, and has no per-plugin settings form.',
-            )
+            throw rpcError(PLUGIN_CODES.refused, 'DSH plugins have no settings form on the phone. Change their settings in DSH.')
           default:
             throw rpcError(4021, 'plugins.manage action "' + String(parsed.action) + '" is not supported')
         }

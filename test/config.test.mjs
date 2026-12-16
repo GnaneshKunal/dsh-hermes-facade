@@ -28,6 +28,12 @@ test('streamRetainMs is preserved when non-negative and unset otherwise', () => 
   assert.equal(resolveConfig({ streamRetainMs: 'soon' }).streamRetainMs, undefined)
 })
 
+test('eventScope is open unless it is all', () => {
+  assert.equal(resolveConfig({}).eventScope, 'open')
+  assert.equal(resolveConfig({ eventScope: 'all' }).eventScope, 'all')
+  assert.equal(resolveConfig({ eventScope: 'everything' }).eventScope, 'open')
+})
+
 test('interactionTimeoutMs defaults to ten minutes, keeps 0 and stays within a timer', () => {
   assert.equal(resolveConfig({}).interactionTimeoutMs, 600_000)
   assert.equal(resolveConfig({ interactionTimeoutMs: 0 }).interactionTimeoutMs, 0)

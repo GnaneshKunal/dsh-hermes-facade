@@ -1949,6 +1949,51 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
       async updateBundle(name, version, options) {
         return invoke('pluginManager', 'updateBundle', { name, version, options })
       },
+
+      /**
+       * Install one bundle. The host runs pnpm in the profile and restores the
+       * profile when the install fails.
+       * @param {string} spec pnpm install spec.
+       * @param {object} options InstallBundleOptions.
+       * @returns {Promise<object>} ChangeResult; `pendingBuilds` names packages
+       *   whose install scripts need permission on the host.
+       */
+      async installBundle(spec, options) {
+        return invoke('pluginManager', 'installBundle', { spec, options })
+      },
+
+      /**
+       * Uninstall one bundle the profile installed.
+       * @param {string} name bundle package name.
+       * @returns {Promise<object>} ChangeResult.
+       */
+      async removeBundle(name) {
+        return invoke('pluginManager', 'removeBundle', { name })
+      },
+
+      /**
+       * The configured plugin indexes. `pluginMarket` is an optional bundle.
+       * @returns {Promise<Array<{url: string}>|undefined>} indexes, undefined
+       *   when this host does not run the plugin market.
+       */
+      async marketIndexes() {
+        try {
+          return await invoke('pluginMarket', 'listIndexes', {})
+        } catch (error) {
+          if (PLUGIN_SERVICE_MISSING_CODES.has(String(error?.code ?? ''))) return undefined
+          throw error
+        }
+      },
+
+      /**
+       * One page of an index.
+       * @param {string} url configured index URL.
+       * @param {object} query MarketQuery.
+       * @returns {Promise<object>} MarketSearchResult.
+       */
+      async marketSearch(url, query) {
+        return invoke('pluginMarket', 'search', { url, query })
+      },
     },
 
     /**
