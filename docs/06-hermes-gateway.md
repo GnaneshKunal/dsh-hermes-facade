@@ -394,8 +394,8 @@ answers `403`, and the all-add fallback runs only for an untracked file.
   converter (`afconvert` on macOS, `ffmpeg` elsewhere) and the stock speech
   Remote's 4 MiB/120 s default can refuse a recording the route's own 25 MiB
   bound allows; spoken replies still have no primitive.
-- **Empty/absent:** Kanban, Bots, Bot (the full upstream-blocked catalogue is [docs/08-upstream-gaps.md](08-upstream-gaps.md))
-  screen. Those screens exist on a Hermes host; here they have no backend, and
+- **Empty/absent:** Kanban, the live bot screen (the full upstream-blocked catalogue is [docs/08-upstream-gaps.md](08-upstream-gaps.md)).
+  Those screens exist on a Hermes host; here they have no backend, and
   unimplemented methods make their controls hide rather than error (the sidebar
   toggles for Tasks are local, so that screen shows its
   own error; Kanban's config 404 gives the clean "unavailable").

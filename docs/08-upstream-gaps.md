@@ -30,7 +30,7 @@ and keep the old evidence in the PR/CHANGELOG rather than deleting it silently.
 | **Session title / name** | rename and display | works via `session.title` / the write-fenced PATCH | works | **SUPPORTED** | — (not the same thing as `preview`) |
 | **Goal** | `/goal` create/edit/pause/resume/clear and a goal snapshot | a real goal domain exists (`@deepseek-ai/dsh-goal`, `dsh-command-goal`) and `commands/execute` resolves a live agent | works: `command.dispatch` runs the host's `/goal`; `session.control.read` returns `{control:{goal:{title,status,turns_used,max_turns}}}`. `done`/`stop` map to clear; `wait`/`gate`/`draft`/`unwait` are refused. Loop/heartbeat are absent, and `session.control` stays unavailable | **PARTIAL / UPSTREAM** | goal works; a loop/heartbeat primitive is still missing |
 | **Goal loop / heartbeat** | Pause/Resume in the goal menu | no loop/heartbeat primitive; only the goal phase/activation exists | absent/null; controls must hide or refuse | **UPSTREAM** | a DSH loop/heartbeat domain; do not emulate it with a cron job |
-| **Bots** | create/configure a Profile-bot, hidden bot chats, soul | `agentPresets/*` is read-only; no profile store or writable soul | `profiles.*` answers 404/-32601; Bots screen errors | **FACADE** | a facade-owned profile store + soul injection; this is our work, not a DSH primitive |
+| **Bots** | create/configure a Profile-bot, hidden bot chats, soul | `agentPresets/*` is read-only; no profile store or writable soul | the facade keeps bots in `bots.json` and adds the soul through a DSH system-prompt section; per-bot tools, skills and MCP servers report `applied:false` | **SUPPORTED** (per-bot tools, skills, MCP servers: not applied) | — |
 | **Side tasks (`/btw`, `/background`)** | side question and background runs | no DSH side-task/background primitive | `prompt.btw`/`prompt.background` absent | **UPSTREAM** | a DSH sidechain/background-job API |
 | **Delegated work** | subagent list/tail/interrupt | subagent sessions exist; their live events/tail do not | absent | **UPSTREAM** | subagent event/tail API |
 | **Chat edit / regenerate / retry / undo / clear / `/rollback`** | rewind the transcript and re-run | no user transcript-truncation or checkpoint primitive | these controls append or answer 404/400 | **UPSTREAM** | a DSH transcript truncate/rewind primitive |
@@ -111,12 +111,12 @@ not an arbitrary user truncation API. Until DSH exposes one, those controls must
 append or refuse; do not implement a local shadow transcript, because it would
 diverge from the session log the agent reads.
 
-### 3.5 Bots are facade work, not an upstream missing primitive
+### 3.5 Bots live in the facade
 
-DSH's `agentPresets/*` is read-only and has no writable soul. A Bots screen needs
-a facade-owned profile store and a controlled soul injection. It is a large
-feature, but it is **our** work rather than an upstream gap; it stays on the
-roadmap as such.
+DSH's `agentPresets/*` is read-only and has no writable soul, so the facade keeps
+the bots itself (`bots.json` in its state directory) and gives a bot's chat its soul
+through one DSH system-prompt section. Tools, skills and MCP servers cannot be set
+per bot and report `applied:false`.
 
 ## 4. Non-goals, restated
 

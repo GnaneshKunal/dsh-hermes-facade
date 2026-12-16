@@ -5,6 +5,11 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+Includes a catch-up with Hermex 2.2–2.5 on the Hermes listener (`:9121`), checked against
+the v2.5.0 client sources.
+
 ### Added
 
 - **Discover, install and remove plugins (Hermes listener).** Hermex's Discover tab
@@ -44,71 +49,6 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   contributes nothing to any other chat. `session.archive` (Redde's Start
   Fresh) is served. Bot chats are kept out of the main profile's lists and
   project lanes.
-
-### Fixed
-
-- **An approval resolved elsewhere no longer holds the chat (`:9121`).** The gateway
-  waited for the phone's answer inside the loop that reads the turn, so a card that
-  was cancelled or answered in another client kept the chat on "waiting", with new
-  prompts queued, until the ten-minute timer. The card now leaves with the ask and
-  the turn carries on. A card also comes back when the host refused its answer, and
-  stays open when one client fails to show it.
-- **A new chat reopened from the list while it runs (`:9121`).** Such a chat runs
-  under its draft id but reopens under its DSH id, which lost its open card and live
-  reply, made Stop do nothing and let a second prompt open a second stream. Both ids
-  now reach the same turn.
-- **Redde can chat on the Hermes listener (`:9121`).** Redde's "Hermes
-  Dashboard" connection speaks the same contract as Hermex 2.x, with three
-  differences that broke it. Hermex's own path is unchanged:
-  - **WebSocket ticket in the query.** Redde opens `/api/ws?ticket=…` with no
-    subprotocol, as stock `hermes serve` accepts it. The facade only read the
-    ticket from `Sec-WebSocket-Protocol`, refused the upgrade with 401, and iOS
-    showed "There was a bad response from the server" on every chat. The
-    subprotocol ticket still wins when both are sent; the query is the
-    fallback. A ticket is single-use and lives 30 s, so one left in a proxy
-    log is already spent.
-  - **Transcript in `session.resume`.** Redde renders a chat from the resume's
-    own rows (`omit_messages: false`), and the reply was always empty. An
-    explicit `false` now carries the same newest-500 rows
-    `GET /api/sessions/{id}/messages` serves. Hermex sends `true` and still
-    gets `messages_omitted`.
-  - **`GET /api/profiles/sessions`** (All Profiles, archived chats) answered
-    404. It now serves the session list for `all` and `default`, and is empty
-    for any other profile.
-  - **Projects.** `projects.project_sessions` (opening a project) answered
-    -32601. It now returns the workspace with its sessions in one `main` lane.
-  - **Make default (Redde's model picker, Hermex's Settings → Default
-    Model).** `profiles.configure` with a model writes DSH's
-    deployment default (the `agent-default-model` entry, through
-    `settings/update` with its revision), carrying the reasoning effort over.
-    Personality, description, toolsets and bot settings report
-    `applied: false`; any profile but `default` is refused (4001).
-  - **Slash commands (Redde and Hermex).** `slash.exec` answered -32601, so
-    a typed `/command` failed in both apps (Hermex showed "method not found").
-    It now runs the line through the host's command execution, the same path
-    as `command.dispatch` (`/goal` keeps its translation). `complete.slash`
-    serves the `/` completion from the command catalogue, which Hermex now
-    shows too.
-  - **`clarify.respond`** (a question answered from a notification or after a
-    reconnect) resolves the open request like `clarify.lock`.
-  - **MCP servers (Redde's Settings → Agent → Gateway), built-in only.**
-    `GET /api/mcp/servers` lists DSH's built-in MCP manager
-    (`@deepseek-ai/dsh-mcp-manager`): names and live status from its `watch`
-    stream, transport and URL/command from its settings entry (no env or
-    headers). `PUT …/{name}/enabled` sets that one path through
-    `settings/mutate`, revision-checked; a plugin-registered server is refused
-    (409). `POST …/{name}/test` runs the manager's probe. Servers owned by a
-    separate MCP plugin are not listed.
-  - **Tasks blueprints and toolsets.** `GET /api/cron/blueprints` and
-    `GET /api/tools/toolsets` answer empty lists instead of 404; their writes
-    are refused with a reason.
-
-
-Catch-up with Hermex 2.2–2.5 on the Hermes listener (`:9121`), checked against
-the v2.5.0 client sources.
-
-### Added
-
 - **An open chat shows a turn another client starts (Hermex #1881).** A
   prompt sent from the DSH web UI, the CLI or another phone on the same
   session now streams into a Hermex chat that has it open: `message.start`
@@ -177,6 +117,61 @@ the v2.5.0 client sources.
 
 ### Fixed
 
+- **An approval resolved elsewhere no longer holds the chat (`:9121`).** The gateway
+  waited for the phone's answer inside the loop that reads the turn, so a card that
+  was cancelled or answered in another client kept the chat on "waiting", with new
+  prompts queued, until the ten-minute timer. The card now leaves with the ask and
+  the turn carries on. A card also comes back when the host refused its answer, and
+  stays open when one client fails to show it.
+- **A new chat reopened from the list while it runs (`:9121`).** Such a chat runs
+  under its draft id but reopens under its DSH id, which lost its open card and live
+  reply, made Stop do nothing and let a second prompt open a second stream. Both ids
+  now reach the same turn.
+- **Redde can chat on the Hermes listener (`:9121`).** Redde's "Hermes
+  Dashboard" connection speaks the same contract as Hermex 2.x, with three
+  differences that broke it. Hermex's own path is unchanged:
+  - **WebSocket ticket in the query.** Redde opens `/api/ws?ticket=…` with no
+    subprotocol, as stock `hermes serve` accepts it. The facade only read the
+    ticket from `Sec-WebSocket-Protocol`, refused the upgrade with 401, and iOS
+    showed "There was a bad response from the server" on every chat. The
+    subprotocol ticket still wins when both are sent; the query is the
+    fallback. A ticket is single-use and lives 30 s, so one left in a proxy
+    log is already spent.
+  - **Transcript in `session.resume`.** Redde renders a chat from the resume's
+    own rows (`omit_messages: false`), and the reply was always empty. An
+    explicit `false` now carries the same newest-500 rows
+    `GET /api/sessions/{id}/messages` serves. Hermex sends `true` and still
+    gets `messages_omitted`.
+  - **`GET /api/profiles/sessions`** (All Profiles, archived chats) answered
+    404. It now serves the session list for `all` and `default`, and is empty
+    for any other profile.
+  - **Projects.** `projects.project_sessions` (opening a project) answered
+    -32601. It now returns the workspace with its sessions in one `main` lane.
+  - **Make default (Redde's model picker, Hermex's Settings → Default
+    Model).** `profiles.configure` with a model writes DSH's
+    deployment default (the `agent-default-model` entry, through
+    `settings/update` with its revision), carrying the reasoning effort over.
+    Personality, description, toolsets and bot settings report
+    `applied: false`; any profile but `default` is refused (4001).
+  - **Slash commands (Redde and Hermex).** `slash.exec` answered -32601, so
+    a typed `/command` failed in both apps (Hermex showed "method not found").
+    It now runs the line through the host's command execution, the same path
+    as `command.dispatch` (`/goal` keeps its translation). `complete.slash`
+    serves the `/` completion from the command catalogue, which Hermex now
+    shows too.
+  - **`clarify.respond`** (a question answered from a notification or after a
+    reconnect) resolves the open request like `clarify.lock`.
+  - **MCP servers (Redde's Settings → Agent → Gateway), built-in only.**
+    `GET /api/mcp/servers` lists DSH's built-in MCP manager
+    (`@deepseek-ai/dsh-mcp-manager`): names and live status from its `watch`
+    stream, transport and URL/command from its settings entry (no env or
+    headers). `PUT …/{name}/enabled` sets that one path through
+    `settings/mutate`, revision-checked; a plugin-registered server is refused
+    (409). `POST …/{name}/test` runs the manager's probe. Servers owned by a
+    separate MCP plugin are not listed.
+  - **Tasks blueprints and toolsets.** `GET /api/cron/blueprints` and
+    `GET /api/tools/toolsets` answer empty lists instead of 404; their writes
+    are refused with a reason.
 - **The 24-hour Usage window (Hermex #1690) stays inside it.** `days=1`
   no longer puts a session on a day row before the window, and token rows use
   the host's local days, as the cost rows do. The cost meter keeps whole
