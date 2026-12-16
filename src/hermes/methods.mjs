@@ -93,6 +93,32 @@ function goalLineOf(argument) {
 }
 
 /**
+ * The `display.status` reply: this profile has no Agent's Screen.
+ *
+ * The shape is Hermes's `DisplayStatus`, with every field present. DSH has no
+ * bot desktop on any platform, so `supported` is false and nothing is
+ * installed or running. The agent holds the lease, because no person can take
+ * over a screen that does not exist.
+ *
+ * @param {string} profile profile name.
+ * @returns {object} DisplayStatus.
+ */
+export function displayStatusOf(profile) {
+  return {
+    profile,
+    profile_key: profile,
+    supported: false,
+    installed: false,
+    missing: [],
+    running: false,
+    geometry: '',
+    install_command: null,
+    blocker: null,
+    lease: { holder: 'agent', viewer_hash: null, reason: '', epoch: 0 },
+  }
+}
+
+/**
  * The `setup.status` reply for one DSH model catalog.
  *
  * `provider_configured` is reported only when the catalog settles it:
@@ -1384,6 +1410,18 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         const read = controlOf(await host.sessionGoal(sessions.resolve(sessionId)))
         completeControl(read.control)
         return read
+      }
+      case 'display.status': {
+        // Hermes 0.22's Agent's Screen is a profile's own Linux desktop (Xvnc +
+        // Xfce, `tools/bot_desktop/`) that its computer_use tool draws on. DSH
+        // has no such desktop, so there is nothing to watch. -32601 here is
+        // wrong: Redde reads it as "this Hermes predates display.*" and tells
+        // the user to upgrade to 0.22 (`BotScreen.swift`, `isMissingMethod`).
+        // An unsupported status is the true answer, and Redde shows it as "no
+        // screen on this host". The other display.* methods stay -32601: Redde
+        // calls them only after a status that says a screen exists.
+        const profile = profileParam(p.profile)
+        return displayStatusOf(profile)
       }
       case 'setup.status': {
         // Hermex 2.5.0's session list asks this once per connect, on refresh and
