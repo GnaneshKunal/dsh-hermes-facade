@@ -5000,8 +5000,13 @@ test('the Hermes mobile app\'s startup reads: every field it requires, as Hermes
     // A bot's list is its own chats, never the main profile's.
     const main = await api(harness.base, '/api/sessions?archived=include&limit=100&offset=0&order=recent&profile=default', { cookie })
     assert.ok(main.json.sessions.some(row => row.id === 'sess-mock'))
-    for (const key of ['message_count', 'is_active', 'input_tokens', 'git_branch', '_lineage_root_id']) {
+    for (const key of ['ended_at', 'git_branch', 'project_id', '_lineage_root_id', 'continuation_kind']) {
       assert.equal(Object.hasOwn(main.json.sessions[0], key), true, 'session row lacks ' + key)
+    }
+    // Counts DSH does not report are not made up: Redde shows them and hides a
+    // chat counted 0 on the Watch.
+    for (const key of ['tool_call_count', 'input_tokens', 'output_tokens', 'is_active']) {
+      assert.equal(Object.hasOwn(main.json.sessions[0], key), false, key + ' must not be invented')
     }
     const bot = await api(harness.base, '/api/sessions?archived=include&limit=100&offset=0&order=recent&profile=pelly', { cookie })
     assert.equal(bot.json.sessions.some(row => row.id === 'sess-mock'), false)

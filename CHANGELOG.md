@@ -29,8 +29,9 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   - `client.capabilities` lists `server_requests` (`approval`, `clarify`) with Hermes's flags;
   - `profiles.list` rows carry `path` (a bot's folder) and the rest of a profile row;
     `GET /api/profiles` returns rows instead of names;
-  - session rows and transcript rows carry every field Hermes sends, null when DSH has no
-    value; a newest page says `has_more`, and the page names the profile it was asked for;
+  - transcript rows carry every field Hermes sends, null when DSH has no value; session
+    rows add Hermes's nullable fields (counts DSH does not report stay out rather than
+    read as 0); a newest page says `has_more`, and names the profile it was asked for;
   - `session.control.read` adds `revision` and `updated_at`;
   - `delegation.status`, `process.list`, `rollback.list` and `gateway.capabilities` answer
     empty instead of "method not found".

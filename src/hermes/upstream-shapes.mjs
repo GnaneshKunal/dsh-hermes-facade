@@ -138,7 +138,12 @@ export function httpProfileRow(name, path, isDefault) {
   }
 }
 
-/** `StoredSessionRow` defaults. */
+/**
+ * `StoredSessionRow` fields whose honest value is null when DSH has none.
+ * The counters (`message_count`, `tool_call_count`, the token counts) and
+ * `is_active` are left out: DSH does not report them, and 0 is not unknown.
+ * Redde shows them ("0 messages") and hides a chat counted 0 on the Watch.
+ */
 const SESSION_ROW = {
   title: null,
   preview: null,
@@ -147,11 +152,6 @@ const SESSION_ROW = {
   started_at: null,
   ended_at: null,
   last_active: null,
-  message_count: 0,
-  tool_call_count: 0,
-  input_tokens: 0,
-  output_tokens: 0,
-  is_active: false,
   cwd: null,
   git_branch: null,
   git_repo_root: null,
