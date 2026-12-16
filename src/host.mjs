@@ -1804,6 +1804,66 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
       return () => { try { fiber?.dispose?.() } catch { /* already gone with the plugin */ } }
     },
 
+    /**
+     * Register the `message_agent` tool, delivered by `deliver`.
+     *
+     * Hermex's @mention note tells the agent to use message_agent, a Hermes host
+     * tool DSH does not have. The tool is a plain DSH tool definition (JSON
+     * Schema parameters), so the facade needs no DSH package import.
+     * @param {(input: {fromSessionId?: string, to: string, text: string, sessionId?: string}) => Promise<object>} deliver delivery.
+     * @returns {() => void} removes the tool.
+     */
+    agentTool(deliver) {
+      if (typeof ctx.inject !== 'function') return () => {}
+      const fiber = ctx.inject(['tools'], scope => {
+        scope.tools.register({
+          name: 'message_agent',
+          description: 'Send a message to another agent (a bot) on this host, such as one the user @mentioned. ' +
+            'Compose your own message; do not forward the user\'s text verbatim. The message starts a turn in that agent\'s chat, ' +
+            'visible in the app; its answer arrives later as a new message in this chat, not as this tool\'s result. ' +
+            'To answer a message you received, use the to and session_id it names. Use "hermes" for the main agent.',
+          parameters: {
+            type: 'object',
+            properties: {
+              to: { type: 'string', description: 'The agent\'s handle, without "@" (for example "checker"), or "hermes" for the main agent.' },
+              text: { type: 'string', description: 'The message.' },
+              session_id: { type: 'string', description: 'Only to answer a message you received: the session_id that message names.' },
+            },
+            required: ['to', 'text'],
+          },
+          output: {
+            schema: {
+              type: 'object',
+              properties: {
+                delivered: { type: 'boolean' },
+                to: { type: 'string' },
+                session_id: { type: 'string' },
+                status: { type: 'string' },
+                reason: { type: 'string' },
+              },
+              required: ['delivered', 'to'],
+            },
+            render(_args, value) {
+              if (value?.delivered === true) {
+                return [{ type: 'text', text: 'delivered to @' + value.to + (value.status === 'queued' ? ' (queued behind its current turn)' : '') + '; its answer will arrive as a new message here' }]
+              }
+              return [{ type: 'text', text: 'not delivered: ' + String(value?.reason ?? 'unknown reason') }]
+            },
+          },
+          async execute(args, exec) {
+            const sessionId = exec?.agent?.session?.id
+            return deliver({
+              ...(typeof sessionId === 'string' ? { fromSessionId: sessionId } : {}),
+              to: String(args?.to ?? ''),
+              text: String(args?.text ?? ''),
+              ...(typeof args?.session_id === 'string' && args.session_id.length > 0 ? { sessionId: args.session_id } : {}),
+            })
+          },
+        })
+      })
+      return () => { try { fiber?.dispose?.() } catch { /* already gone with the plugin */ } }
+    },
+
     async models() {
       // ModelCatalog: { default: {provider, model}, groups: [{id, name, models:[{id,name,reasoning}]}], failures }
       return modelCatalog()

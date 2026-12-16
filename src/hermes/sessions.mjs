@@ -272,6 +272,18 @@ export function createSessionRegistry({ backend, dir, logger = console }) {
   }
 
   /**
+   * The first draft a predicate accepts, oldest first.
+   * @param {(entry: object) => boolean} predicate test.
+   * @returns {object|undefined} draft.
+   */
+  function find(predicate) {
+    for (const entry of drafts.values()) {
+      if (predicate(entry)) return entry
+    }
+    return undefined
+  }
+
+  /**
    * Forget a draft whose chat is gone.
    * @param {string} id client id.
    * @returns {void}
@@ -294,5 +306,5 @@ export function createSessionRegistry({ backend, dir, logger = console }) {
     return folders
   }
 
-  return { createDraft, draft, resolve, isDraft, promote, noteTitle, update, cwds, forget, ownerOf, profileOf, isHidden, unpromotedOf, save: scheduleSave }
+  return { createDraft, draft, resolve, isDraft, promote, noteTitle, update, cwds, forget, ownerOf, profileOf, isHidden, unpromotedOf, find, save: scheduleSave }
 }

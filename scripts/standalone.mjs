@@ -493,6 +493,7 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
     },
     warm() {},
     lastPrompt() { return promptLog[promptLog.length - 1] },
+    prompts() { return [...promptLog] },
     async commands() { return [] },
     /**
      * Mock slash-command execution. The mock host has no command domain: it
@@ -612,6 +613,12 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
     promptSection(textFor) {
       this.soulFor = textFor
       return () => { this.soulFor = undefined }
+    },
+    /** The message_agent delivery the gateway registers. */
+    messageAgent: undefined,
+    agentTool(deliver) {
+      this.messageAgent = deliver
+      return () => { this.messageAgent = undefined }
     },
     /** Default-model writes, for the profiles.configure test. */
     defaultModelWrites: [],

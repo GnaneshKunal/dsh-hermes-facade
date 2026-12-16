@@ -5,6 +5,17 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Added
+
+- **`message_agent` (Hermes listener).** When you @mention a bot, Hermex tells the
+  agent to use `message_agent`, a Hermes host tool DSH does not have. The facade now
+  registers it as a DSH tool. A message starts a turn in the target bot's chat
+  "Messages from @<sender>" (one per sender, reused), with the bot's soul, and names
+  the call that answers it. An answer may go only to a chat that wrote to the
+  answering one, and a chat may send six messages per ten minutes. Before this, an
+  agent asked to reach a bot had no honest way to do it, and one forged a login to
+  the gateway instead.
+
 ### Fixed
 
 - **A bot's chat starts in the bot's own folder (Hermes listener).** Redde and Hermex
