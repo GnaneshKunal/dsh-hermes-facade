@@ -22,6 +22,11 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Fixed
 
+- **Redde's Agent's Screen no longer asks for Hermes 0.22 (Hermes listener).** It asks
+  `display.status`, and the facade answered -32601, which Redde reads as an older Hermes.
+  DSH has no bot desktop to watch, so `display.status` now answers that there is no
+  screen on this host (`supported: false`, not running, the agent holds the lease).
+  The other `display.*` methods still answer -32601.
 - **The Hermes mobile app connects (Hermes listener).** Nous Research's own app requires
   fields Hermex and Redde treat as optional, and failed on each reply that left one out.
   It dropped the socket at once ("Hermes did not answer in time"), then could not read the

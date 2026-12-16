@@ -8,7 +8,7 @@ import test from 'node:test'
 import { createFacadeServer } from '../src/server.mjs'
 import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
-import { compressReplyOf, setupStatusOf } from '../src/hermes/methods.mjs'
+import { compressReplyOf, displayStatusOf, setupStatusOf } from '../src/hermes/methods.mjs'
 import { openTurnOf } from '../src/hermes/foreign.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
 import { installFakeGh } from './fake-gh.mjs'
@@ -4106,6 +4106,37 @@ test('setup.status reports the provider DSH can route', async () => {
 
       const other = await socket.call('setup.status', { profile: 'work' })
       assert.equal(other.error.code, 4001)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('display.status says there is no Agent\'s Screen instead of "method not found"', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      // Redde reads -32601 as "needs Hermes 0.22"; a status is the true answer.
+      const status = await socket.call('display.status', { profile: 'default' })
+      assert.equal(status.error, undefined)
+      assert.deepEqual(status.result, displayStatusOf('default'))
+      assert.equal(status.result.supported, false)
+      assert.equal(status.result.running, false)
+      assert.equal(status.result.lease.holder, 'agent')
+
+      // No profile named means the main one, as Redde sends it.
+      assert.equal((await socket.call('display.status', {})).result.profile, 'default')
+
+      const other = await socket.call('display.status', { profile: 'work' })
+      assert.equal(other.error.code, 4001)
+
+      // Nothing else of the screen exists here.
+      assert.equal((await socket.call('display.start', { profile: 'default' })).error.code, -32601)
     } finally {
       socket.ws.close()
     }
