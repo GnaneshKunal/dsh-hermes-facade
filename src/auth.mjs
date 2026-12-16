@@ -15,7 +15,7 @@
  */
 
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readOptional } from './config.mjs'
 
@@ -27,6 +27,55 @@ const MAX_SESSIONS = 200
 
 /** scrypt cost parameters. */
 const SCRYPT = { N: 16384, r: 8, p: 1, keylen: 32 }
+
+/**
+ * Store a password as its scrypt hash in `<dir>/password.json` (0600),
+ * replacing the file whole. The password itself is never written.
+ * @param {string} dir state directory.
+ * @param {string} password the new password.
+ * @returns {{salt: string, hash: string}} the stored record.
+ */
+export function writePassword(dir, password) {
+  if (typeof password !== 'string' || password.length === 0) throw new Error('the password is empty')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const salt = randomBytes(16).toString('hex')
+  const record = { salt, hash: scryptSync(password, salt, SCRYPT.keylen, SCRYPT).toString('hex') }
+  const path = join(dir, 'password.json')
+  const temporary = path + '.tmp'
+  writeFileSync(temporary, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 })
+  renameSync(temporary, path)
+  return record
+}
+
+/**
+ * A new random password, as the first start makes one.
+ * @returns {string} 12 URL-safe characters.
+ */
+export function generatePassword() {
+  return randomBytes(9).toString('base64url')
+}
+
+/**
+ * Read a stored password record.
+ * @param {string} path password.json path.
+ * @returns {{salt: string, hash: string}|undefined} the record, or undefined when missing or broken.
+ */
+function readRecord(path) {
+  const stored = readOptional(path)
+  if (typeof stored !== 'string' || stored.trim().length === 0) return undefined
+  let record
+  try { record = JSON.parse(stored) } catch { return undefined }
+  return typeof record?.hash === 'string' && typeof record?.salt === 'string' ? record : undefined
+}
+
+/**
+ * The file's change time, to see a password set while running.
+ * @param {string} path file path.
+ * @returns {number|undefined} mtime in ms, or undefined when missing.
+ */
+function mtimeOf(path) {
+  try { return statSync(path).mtimeMs } catch { return undefined }
+}
 
 /**
  * The stored form of a cookie.
@@ -99,18 +148,30 @@ export function createAuth({ dir, ttlSeconds }) {
     renameSync(temporary, sessionsPath)
   }
 
-  let record
   let generatedPassword
-
-  const stored = readOptional(passwordPath)
-  if (typeof stored === 'string' && stored.trim().length > 0) {
-    try { record = JSON.parse(stored) } catch { record = undefined }
+  let record = readRecord(passwordPath)
+  if (record === undefined) {
+    generatedPassword = generatePassword()
+    record = writePassword(dir, generatedPassword)
   }
-  if (record === undefined || typeof record.hash !== 'string' || typeof record.salt !== 'string') {
-    generatedPassword = randomBytes(9).toString('base64url')
-    const salt = randomBytes(16).toString('hex')
-    record = { salt, hash: scryptSync(generatedPassword, salt, SCRYPT.keylen, SCRYPT).toString('hex') }
-    writeFileSync(passwordPath, JSON.stringify(record, null, 2) + '\n', { mode: 0o600 })
+  let recordMtime = mtimeOf(passwordPath)
+
+  /**
+   * The current record. A password set while the facade runs (`npm run
+   * set-password`) is read on the next sign-in; a file that goes missing or
+   * breaks keeps the last good one, so nobody is locked out or let in by it.
+   * @returns {{salt: string, hash: string}} the record to check against.
+   */
+  function currentRecord() {
+    const mtime = mtimeOf(passwordPath)
+    if (mtime !== undefined && mtime !== recordMtime) {
+      const fresh = readRecord(passwordPath)
+      if (fresh !== undefined) {
+        record = fresh
+        recordMtime = mtime
+      }
+    }
+    return record
   }
 
   /**
@@ -120,8 +181,10 @@ export function createAuth({ dir, ttlSeconds }) {
    */
   function verifyPassword(candidate) {
     if (typeof candidate !== 'string' || candidate.length === 0) return false
-    const derived = scryptSync(candidate, record.salt, SCRYPT.keylen, SCRYPT)
-    return timingSafeEqual(derived, Buffer.from(record.hash, 'hex'))
+    const { salt, hash } = currentRecord()
+    const derived = scryptSync(candidate, salt, SCRYPT.keylen, SCRYPT)
+    const expected = Buffer.from(hash, 'hex')
+    return derived.length === expected.length && timingSafeEqual(derived, expected)
   }
 
   /**
