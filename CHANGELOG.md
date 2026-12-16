@@ -20,6 +20,24 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   written to stderr. `npm run set-password` stores a new one (random and printed once,
   or read from stdin), and the facade uses it from the next sign-in without a restart.
 
+### Fixed
+
+- **The Hermes mobile app connects (Hermes listener).** Nous Research's own app requires
+  fields Hermex and Redde treat as optional, and failed on each reply that left one out.
+  It dropped the socket at once ("Hermes did not answer in time"), then could not read the
+  bots ("Agents unavailable") or a chat's history. The facade now answers as Hermes does:
+  - `client.capabilities` lists `server_requests` (`approval`, `clarify`) with Hermes's flags;
+  - `profiles.list` rows carry `path` (a bot's folder) and the rest of a profile row;
+    `GET /api/profiles` returns rows instead of names;
+  - transcript rows carry every field Hermes sends, null when DSH has no value; session
+    rows add Hermes's nullable fields (counts DSH does not report stay out rather than
+    read as 0); a newest page says `has_more`, and names the profile it was asked for;
+  - `session.control.read` adds `revision` and `updated_at`;
+  - `delegation.status`, `process.list`, `rollback.list` and `gateway.capabilities` answer
+    empty instead of "method not found".
+- **`GET /api/sessions?profile=` lists that profile's chats.** It ignored the parameter, so a
+  bot's list showed the main profile's chats.
+
 ### Added
 
 - **`message_agent` (Hermes listener).** When you @mention a bot, Hermex tells the

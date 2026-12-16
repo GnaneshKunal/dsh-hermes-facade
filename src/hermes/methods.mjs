@@ -29,6 +29,7 @@ import { fastInfoOf, infoPayload } from './turn.mjs'
 import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
 import { BOT_CHAT_TITLE, createProfileMethods } from './profiles.mjs'
+import { capabilitiesReply, completeControl, completeProfilesList, EMPTY_REPLIES } from './upstream-shapes.mjs'
 import { catalogVersionOf, featuredSpecOf, installSpecOf } from './plugin-catalog.mjs'
 import {
   assertChanged, installReplyOf, listableBundle, parseManageParams, PLUGIN_CODES, pluginRowOf, pluginsBodyOf, removalRefusalOf, toggleReplyOf,
@@ -763,7 +764,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
     if (typeof host?.sessionGoal !== 'function') return
     try {
       const projection = await host.sessionGoal(sessions.resolve(sessionId))
-      hub.publish('session.control.update', { control: controlOf(projection).control }, sessionId)
+      hub.publish('session.control.update', { control: completeControl(controlOf(projection).control) }, sessionId)
     } catch (error) {
       logger.warn?.('hermes-gateway: goal control update failed: ' + String(error?.message ?? error))
     }
@@ -783,9 +784,11 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       case 'client.capabilities':
         // Acknowledging server_requests is what makes the host send approval and
         // clarify as reverse requests. Refusing it withdraws approvals silently.
-        return { ok: true, server_requests: true }
+        // The reply lists those requests as Hermes does: the Hermes mobile app
+        // drops the connection on any other shape.
+        return capabilitiesReply()
       case 'profiles.list':
-        return profiles === undefined ? profilesListBody() : await profiles.list(p)
+        return completeProfilesList(profiles === undefined ? profilesListBody() : await profiles.list(p), botsDir)
       case 'profiles.create':
         if (profiles === undefined) throw rpcError(-32601, 'Bots are not available on this host')
         return await profiles.create(p)
@@ -1378,7 +1381,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (typeof host?.sessionGoal !== 'function') throw rpcError(-32601, 'session.control.read is not available on this host')
         // The goal only: DSH has no loop or heartbeat domain, so their keys are
         // absent (never empty objects) and the phone offers no Pause/Resume.
-        return controlOf(await host.sessionGoal(sessions.resolve(sessionId)))
+        const read = controlOf(await host.sessionGoal(sessions.resolve(sessionId)))
+        completeControl(read.control)
+        return read
       }
       case 'setup.status': {
         // Hermex 2.5.0's session list asks this once per connect, on refresh and
@@ -1635,6 +1640,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         }
       }
       default: {
+        // Features DSH lacks that the Hermes mobile app reads on every chat
+        // open: an empty reply hides them, where -32601 shows an error.
+        if (Object.hasOwn(EMPTY_REPLIES, method)) return EMPTY_REPLIES[method]()
         if (!unavailable.has(method)) {
           unavailable.add(method)
           logger.info?.('hermes-gateway: unsupported method ' + method + ' answered -32601')

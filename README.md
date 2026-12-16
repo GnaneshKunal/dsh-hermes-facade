@@ -184,6 +184,11 @@ Chat, history, approvals and clarifications, slash commands and their completion
 the model picker's Make Default work. Gateway admin (logs, restart/update), bot groups
 (`groups.*`), Kanban, sudo/secret prompts and the screen (`display.*`) are not served.
 
+**Hermes mobile** (Nous Research's own app, beta) works on the same listener: choose Password,
+enter the `:9121` address, any username and the facade password. Replies carry every field
+Hermes sends, which this app requires; subagents, background processes and checkpoints read as
+empty.
+
 **Bots** (Redde's and Hermex's Bots screens) are kept by the facade in
 `~/.dsh/hermes-facade/bots.json`: name, personality, description, model, avatar and the apps'
 look settings. A bot's chat is an ordinary DSH session; the facade gives it the bot's personality
