@@ -7,7 +7,7 @@ serve. It is deliberately separate from the happy-path contract in
 DeepSeek Harness has no primitive, it is recorded here with the evidence and the
 smallest upstream change that would unlock it.
 
-**Last audited:** 2026-11-08, against the DSH checkout and the Hermex 2.x client.
+**Last audited:** 2026-12-16, against DSH 0.3.0-rc.2 and the Hermex 2.5 client.
 When DSH gains a primitive, move the row to "supported", add the route/method,
 and keep the old evidence in the PR/CHANGELOG rather than deleting it silently.
 
@@ -33,7 +33,16 @@ and keep the old evidence in the PR/CHANGELOG rather than deleting it silently.
 | **Bots** | create/configure a Profile-bot, hidden bot chats, soul | `agentPresets/*` is read-only; no profile store or writable soul | `profiles.*` answers 404/-32601; Bots screen errors | **FACADE** | a facade-owned profile store + soul injection; this is our work, not a DSH primitive |
 | **Side tasks (`/btw`, `/background`)** | side question and background runs | no DSH side-task/background primitive | `prompt.btw`/`prompt.background` absent | **UPSTREAM** | a DSH sidechain/background-job API |
 | **Delegated work** | subagent list/tail/interrupt | subagent sessions exist; their live events/tail do not | absent | **UPSTREAM** | subagent event/tail API |
-| **Chat edit / regenerate / retry / undo / compress / clear** | rewind the transcript and re-run | no user transcript-truncation primitive; compaction exists but is not an edit/rewind API | these controls append or answer 404/400 | **UPSTREAM** | a DSH transcript truncate/rewind primitive |
+| **Chat edit / regenerate / retry / undo / clear / `/rollback`** | rewind the transcript and re-run | no user transcript-truncation or checkpoint primitive | these controls append or answer 404/400 | **UPSTREAM** | a DSH transcript truncate/rewind primitive |
+| **Compress** | `session.compress`, optionally with a focus topic | DSH `/compact` compacts history; it takes no focus topic | `session.compress` runs `/compact` and maps the result to `compressed`/`aborted`; a `focus_topic` is refused | **SUPPORTED** (focus topic: **UPSTREAM**) | a focus/instructions argument on `/compact` |
+| **Session origin / hide CLI sessions** | each row says where it came from (phone, CLI, web, Task), and a switch hides CLI sessions | `SessionSummary` carries no origin | no origin field; the switch has nothing to filter on | **UPSTREAM** | an origin field on the session summary (#1689) |
+| **Steer one delegated worker** | send a message to a single subagent | no per-worker input channel | absent | **UPSTREAM** | a DSH API to address one worker |
+| **Stop keeps queued prompts** | Stop ends the running turn but leaves the queue | `session/cancel` drops queued input with the turn | Stop cancels the turn and the queue | **UPSTREAM** | a cancel mode that keeps queued input |
+| **Prompt cache timer** | the time left before the prompt cache expires | turn usage reports cache tokens, not cache expiry | absent | **UPSTREAM** | cache expiry/TTL in the turn usage |
+| **Connected Apps** | list, connect and disconnect connectors | no client-visible connector management API | absent | **UPSTREAM** | a DSH connectors API |
+| **Vault sign-in prompts** | the phone answers a vault/credential prompt | no vault prompt event on the wire | absent | **UPSTREAM** | vault prompt events plus a reply method |
+| **Approval folder / site** | an approval names the folder or website it covers | approval requests carry the tool call, not a normalized folder or site | the approval shows the tool and its input | **UPSTREAM** | folder/site fields in approval requests |
+| **Dropped model switch** | a notice when a requested model switch is dropped | no event when a switch is dropped | silent | **UPSTREAM** | a `model_switch.dropped` (or similar) event |
 | **Session delete** | remove a session | no delete primitive | honest 400 | **UPSTREAM** | a DSH session-delete primitive |
 | **Move-to-Hermes import** | inject an exported transcript | DSH cannot inject a transcript | honest 400 | **UPSTREAM** | a DSH transcript-import primitive |
 | **Spoken replies (TTS)** | `/api/audio/speak` | no synthesis primitive | 404 | **UPSTREAM** | a DSH speech-synthesis Remote |
