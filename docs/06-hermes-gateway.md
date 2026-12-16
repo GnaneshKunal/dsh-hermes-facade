@@ -53,8 +53,9 @@ exactly one place.
 Hermex --WS/JSON-RPC--> gateway (:9121) --HTTP/SSE--> facade (:9120) --> dsh
 ```
 
-The internal token is `~/.dsh/hermes-facade/internal.token` (0600) and is
-accepted only from loopback; the user's plaintext password is never stored.
+The internal token is random per process and kept in memory only (both listeners
+run in the DSH process), and it is accepted only from loopback; the user's
+plaintext password is never stored.
 
 ---
 

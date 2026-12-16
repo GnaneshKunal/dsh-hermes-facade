@@ -1146,6 +1146,8 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       return
     }
     if (method === 'POST' && path === '/auth/logout') {
+      facadeAuth.revokeCookie?.(readCookie(req, COOKIE_AT))
+      facadeAuth.revokeCookie?.(readCookie(req, COOKIE_RT))
       res.writeHead(302, {
         location: '/login',
         'set-cookie': [COOKIE_AT + '=; Path=/; Max-Age=0', COOKIE_RT + '=; Path=/; Max-Age=0', COOKIE_PROVIDER + '=; Path=/; Max-Age=0'],

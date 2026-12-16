@@ -832,6 +832,7 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
       }
 
       if (method === 'POST' && path === '/api/auth/logout') {
+        authService.revokeCookie?.(authService.cookieFrom(req))
         sendJson(res, 200, { ok: true }, {
           'set-cookie': COOKIE_NAME + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0',
         })

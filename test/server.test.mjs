@@ -269,6 +269,18 @@ test('login sets a cookie the rest of the API accepts', async t => {
   assert.ok(row.title.length > 0)
 })
 
+test('logout ends the session on the server, not only in the browser', async t => {
+  const { facade, base, password } = await boot()
+  t.after(() => facade.close())
+  const login = await fetch(base + '/api/auth/login', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password }),
+  })
+  const cookie = cookieOf(login)
+  assert.equal((await fetch(base + '/api/sessions', { headers: { cookie } })).status, 200)
+  assert.equal((await fetch(base + '/api/auth/logout', { method: 'POST', headers: { cookie } })).status, 200)
+  assert.equal((await fetch(base + '/api/sessions', { headers: { cookie } })).status, 401)
+})
+
 test('session detail returns messages', async t => {
   const { facade, base, host, password } = await boot()
   t.after(() => facade.close())
