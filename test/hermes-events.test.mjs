@@ -92,3 +92,48 @@ test('forgetting a session drops its turn pin', () => {
   assert.equal(replay.truncated, false)
   assert.equal(replay.events[0].seq, 1)
 })
+
+/** A socket stand-in that keeps what it was sent. */
+function fakeSocket() {
+  const socket = { sent: [], on() {}, sendJson(frame) { socket.sent.push(frame.params.type) } }
+  return socket
+}
+
+test('a socket is sent only the sessions it named, and what concerns every client', () => {
+  const hub = createEventHub()
+  const [one, other] = [fakeSocket(), fakeSocket()]
+  hub.attach(one)
+  hub.attach(other)
+  hub.follow(one, 'a')
+  hub.follow(other, undefined)
+  hub.publish('message.delta', { text: 'x' }, 'a')
+  hub.publish('message.delta', { text: 'x' }, 'b')
+  hub.publish('sessions.changed', {})
+  // A card goes to every client, so its withdrawal must too.
+  hub.publish('request.cancel', { id: 'srv-1' }, 'a')
+  assert.deepEqual(one.sent, ['message.delta', 'sessions.changed', 'request.cancel'])
+  assert.deepEqual(other.sent, ['sessions.changed', 'request.cancel'])
+  assert.equal(hub.since('b', 0).events.length, 1, 'an unsent event is still replayable')
+})
+
+test('scope all sends every session to every socket', () => {
+  const hub = createEventHub({ scope: 'all' })
+  const socket = fakeSocket()
+  hub.attach(socket)
+  hub.publish('message.delta', { text: 'x' }, 'a')
+  assert.deepEqual(socket.sent, ['message.delta'])
+})
+
+test('a socket that names many sessions keeps the latest ones', () => {
+  const hub = createEventHub()
+  const socket = fakeSocket()
+  hub.attach(socket)
+  for (let index = 0; index < 257; index += 1) {
+    hub.follow(socket, 's' + index)
+    hub.follow(socket, 's0')
+  }
+  hub.publish('kept', {}, 's0')
+  hub.publish('dropped', {}, 's1')
+  hub.publish('kept', {}, 's256')
+  assert.deepEqual(socket.sent, ['kept', 'kept'])
+})

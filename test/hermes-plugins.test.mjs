@@ -80,6 +80,7 @@ test('PLUGIN_CODES pins the codes the Plugins screen decodes', () => {
 test('pluginRowOf maps a full BundleInfo onto the row Hermex decodes', () => {
   assert.deepEqual(pluginRowOf(USER_BUNDLE), {
     key: '@acme/dsh-terminal',
+    catalog_name: '@acme/dsh-terminal',
     name: 'Acme Terminal',
     version: '1.2.0',
     description: 'Runs commands on the host',
@@ -130,6 +131,7 @@ test('pluginRowOf flattens a multiline description to one line', () => {
 test('pluginRowOf falls back to the package name when meta is missing', () => {
   assert.deepEqual(pluginRowOf({ ...SHIPPED_BUNDLE, meta: undefined }), {
     key: '@deepseek-ai/dsh-agent',
+    catalog_name: '@deepseek-ai/dsh-agent',
     name: '@deepseek-ai/dsh-agent',
     version: '',
     description: '',
@@ -202,6 +204,7 @@ test('pluginsBodyOf keeps order, drops unnamed bundles and counts sources', () =
     plugins: [
       {
         key: '@acme/dsh-terminal',
+        catalog_name: '@acme/dsh-terminal',
         name: 'Acme Terminal',
         version: '1.2.0',
         description: 'Runs commands on the host',
@@ -212,6 +215,7 @@ test('pluginsBodyOf keeps order, drops unnamed bundles and counts sources', () =
       },
       {
         key: '@deepseek-ai/dsh-agent',
+        catalog_name: '@deepseek-ai/dsh-agent',
         name: 'Agent',
         version: '',
         description: '',
@@ -444,17 +448,24 @@ test('parseManageParams reads an update without an enable flag', () => {
   })
 })
 
-test('parseManageParams reads an install without a key', () => {
-  assert.deepEqual(parseManageParams({ action: 'install', name: '@acme/dsh-plugin' }), {
+test('parseManageParams reads a catalog install and a repository install', () => {
+  assert.deepEqual(parseManageParams({ action: 'install', catalog_name: '@acme/dsh-plugin', ref: '1.2.0', enable: true, force: true }), {
     action: 'install',
     profile: PROFILE_NAME,
     key: '',
-    enable: false,
+    enable: true,
+    catalogName: '@acme/dsh-plugin',
+    identifier: '',
+    ref: '1.2.0',
+    replace: true,
   })
-  assert.equal(parseManageParams({ action: 'install', name: '@acme/dsh-plugin', enable: true }).enable, true)
+  assert.equal(parseManageParams({ action: 'install', identifier: 'acme/dsh-plugin' }).identifier, 'acme/dsh-plugin')
+  for (const params of [{}, { catalog_name: 'a', identifier: 'b/c' }]) {
+    assert.equal(errorOf(() => parseManageParams({ action: 'install', ...params })).rpcCode, 4021)
+  }
 })
 
-test('parseManageParams reads the actions the dispatcher refuses', () => {
+test('parseManageParams reads the key of remove and settings', () => {
   for (const action of ['remove', 'settings']) {
     assert.equal(parseManageParams({ action, key: '@acme/dsh-terminal' }).key, '@acme/dsh-terminal')
   }

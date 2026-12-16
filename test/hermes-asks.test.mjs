@@ -208,3 +208,26 @@ test('a card still expires when a timeout is set', async () => {
     assert.equal(cancel.params.payload.reason, 'timeout')
   }, { interactionTimeoutMs: 80 })
 })
+
+test('a client follows only the chats it uses, but is asked and told about every card', async () => {
+  await withGateway(400, async ({ host, connect }) => {
+    const [owner, viewer, idle] = [await connect(), await connect(), await connect()]
+    await viewer.call('session.resume', { session_id: 'sess-mock', omit_messages: true })
+    const draftId = (await idle.call('session.create', {})).session_id
+    await owner.call('prompt.submit', { session_id: 'sess-mock', text: 'go' })
+    host.simulateApproval('sess-mock')
+    for (const socket of [owner, viewer, idle]) await socket.waitFor(frame => frame.method === 'approval', 'card')
+    host.simulatePromptResolved('sess-mock')
+    for (const socket of [owner, viewer]) {
+      await socket.waitFor(frame => frame.params?.type === 'message.complete', 'the reply')
+      assert.equal(socket.events('message.start', 'sess-mock').length, 1)
+    }
+    await until(() => idle.events('request.cancel').length > 0, 'the withdrawal')
+    assert.deepEqual([...new Set(idle.frames.filter(frame => frame.params?.session_id === 'sess-mock' && frame.method === 'event')
+      .map(frame => frame.params.type))], ['request.cancel'])
+
+    // The id in the reply is enough: nothing else has named the new chat.
+    await owner.call('config.set', { session_id: draftId, key: 'yolo', value: 'on' })
+    await idle.waitFor(frame => frame.params?.type === 'session.info' && frame.params.session_id === draftId, 'the new chat')
+  })
+})

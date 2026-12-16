@@ -16,6 +16,7 @@ import { createServer } from 'node:http'
 import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, join, resolve, sep } from 'node:path'
+import { gzipSync } from 'node:zlib'
 
 import { DEFAULT_INTERACTION_TIMEOUT_MS } from '../config.mjs'
 import { convertToWav, NO_CONVERTER_CODE, WAV_MIME_TYPES } from './audio.mjs'
@@ -30,6 +31,7 @@ import {
 import { createEventHub, publishSessionsChanged } from './events.mjs'
 import { createChangeBroadcaster } from './changes.mjs'
 import { createMethods } from './methods.mjs'
+import { catalogOf } from './plugin-catalog.mjs'
 import { decodeUpload, sanitizeUploadName } from './uploads.mjs'
 import {
   COOKIE_AT,
@@ -182,6 +184,25 @@ function sendJson(res, status, body, headers = {}) {
 }
 
 /**
+ * Send a large JSON answer, gzipped for a client that takes it.
+ * @param {import('node:http').IncomingMessage} req request.
+ * @param {import('node:http').ServerResponse} res response.
+ * @param {object} body body.
+ * @returns {void}
+ */
+function sendCompressed(req, res, body) {
+  if (!/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) { sendJson(res, 200, body); return }
+  const bytes = gzipSync(JSON.stringify(body))
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-encoding': 'gzip',
+    'cache-control': 'no-store',
+    'content-length': bytes.length,
+  })
+  res.end(bytes)
+}
+
+/**
  * Read a bounded JSON body.
  * @param {import('node:http').IncomingMessage} req request.
  * @returns {Promise<object>} parsed body or {}.
@@ -239,6 +260,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     epochOf: () => replayEpoch,
     ...(Number.isSafeInteger(replayRetain) && replayRetain > 0 ? { retain: replayRetain } : {}),
     ...(Number.isSafeInteger(turnRetain) && turnRetain > 0 ? { turnRetain } : {}),
+    ...(config.eventScope === 'all' ? { scope: 'all' } : {}),
   })
   const connections = new Set()
   // cron.changed / projects.changed / skills.changed from DSH's own signals
@@ -1398,6 +1420,24 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       sendJson(res, 200, commandsOf(reply.json ?? {}))
       return
     }
+    // Hermex's Discover tab. Without DSH's plugin market this stays a 404, which
+    // the app shows as "catalog isn't available".
+    if (method === 'GET' && path === '/api/dashboard/plugins/catalog') {
+      if (typeof host?.plugins?.marketIndexes !== 'function' || await host.plugins.marketIndexes() === undefined) {
+        sendJson(res, 404, { detail: 'This host does not run the DSH plugin market' })
+        return
+      }
+      let catalog
+      try {
+        catalog = await catalogOf(host.plugins)
+      } catch (error) {
+        logger.warn?.('hermes-gateway: no plugin index could be read: ' + String(error?.message ?? error))
+        sendJson(res, 502, { detail: 'No plugin index could be read' })
+        return
+      }
+      sendCompressed(req, res, catalog)
+      return
+    }
     // The in-chat Files browser. Every route fences the client's absolute path
     // against the chat folders before reading anything.
     if (method === 'GET' && path === '/api/fs/list') {
@@ -1856,8 +1896,12 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       serverRequests.add(connection)
     }
     if (frame.id === undefined) return
+    // Before the dispatch: a prompt publishes its first frames before it answers.
+    hub.follow(connection, frame.params?.session_id)
     try {
       const result = await methods.dispatch(frame.method, frame.params ?? {})
+      // A new or branched chat is named by the reply.
+      hub.follow(connection, result?.session_id)
       connection.sendJson({ jsonrpc: '2.0', id: frame.id, result })
       noteOpened(connection, frame.method, frame.params ?? {}, result)
     } catch (error) {

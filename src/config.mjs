@@ -112,6 +112,9 @@ export function resolveConfig(raw = {}) {
     interactionTimeoutMs: Number.isSafeInteger(raw.interactionTimeoutMs) && raw.interactionTimeoutMs >= 0
       ? Math.min(raw.interactionTimeoutMs, MAX_TIMER_MS)
       : DEFAULT_INTERACTION_TIMEOUT_MS,
+    // `open` sends a Hermes client the events of the chats it has used on that
+    // connection; `all` sends every client every chat.
+    eventScope: raw.eventScope === 'all' ? 'all' : 'open',
     lanHost,
   }
 }
