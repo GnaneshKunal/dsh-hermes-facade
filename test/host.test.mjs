@@ -1519,6 +1519,42 @@ test('promptSection registers one section that answers per DSH session', () => {
   assert.equal(typeof bare.promptSection(() => ''), 'function')
 })
 
+test('agentTool registers message_agent as a plain DSH tool that delivers for the calling session', async () => {
+  const tools = []
+  let disposed = false
+  const ctx = {
+    typertGateway: { async invoke() { return {} }, async stream() { return (async function* empty() {})() } },
+    connection: { createPeer: () => ({ principal: 'owner' }) },
+    on: () => () => {},
+    inject(names, callback) {
+      assert.deepEqual(names, ['tools'])
+      callback({ tools: { register: tool => { tools.push(tool) } } })
+      return { dispose() { disposed = true } }
+    },
+  }
+  const host = createDshHost({ ctx, logger: { info() {}, warn() {} } })
+  const calls = []
+  const dispose = host.agentTool(async input => {
+    calls.push(input)
+    return input.to === 'checker' ? { delivered: true, to: 'checker', session_id: 'dsh-draft-9', status: 'queued' } : { delivered: false, to: input.to, reason: 'There is no agent @x.' }
+  })
+  assert.equal(tools.length, 1)
+  const [tool] = tools
+  assert.equal(tool.name, 'message_agent')
+  assert.deepEqual(tool.parameters.required, ['to', 'text'])
+  const ok = await tool.execute({ to: 'checker', text: 'hi' }, { agent: { session: { id: 'session-a' } } })
+  assert.deepEqual(calls[0], { fromSessionId: 'session-a', to: 'checker', text: 'hi' })
+  assert.match(tool.output.render({}, ok)[0].text, /^delivered to @checker \(queued/)
+  await tool.execute({ to: 'checker', text: 'hi', session_id: 'dsh-draft-1' }, {})
+  assert.deepEqual(calls[1], { to: 'checker', text: 'hi', sessionId: 'dsh-draft-1' })
+  const refused = await tool.execute({ to: 'x', text: 'hi' }, { agent: { session: { id: 'session-a' } } })
+  assert.equal(tool.output.render({}, refused)[0].text, 'not delivered: There is no agent @x.')
+  dispose()
+  assert.equal(disposed, true)
+  const bare = createDshHost({ ctx: { ...ctx, inject: undefined }, logger: { info() {}, warn() {} } })
+  assert.equal(typeof bare.agentTool(async () => ({})), 'function')
+})
+
 test('sessionPermission tells an unknown preset from a known one', async () => {
   const read = projections => build({}, { projections }).host.sessionPermission('s1')
   assert.equal(await read({ kind: 'sequenced', values: { permissions: { currentValue: 'danger-full-access' } } }), 'danger-full-access')

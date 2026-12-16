@@ -1065,6 +1065,79 @@ test('bots: create, list, open the Bot Chat, edit, avatar, soul and delete, as R
   }
 })
 
+test('message_agent: a chat messages a bot, the bot answers back, and nothing else gets through', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      assert.equal(typeof harness.host.messageAgent, 'function')
+      assert.equal((await socket.call('profiles.create', { name: 'checker', soul: 'You check things.' })).result.ok, true)
+      const send = input => harness.host.messageAgent(input)
+
+      // The main chat the user typed "@checker" in.
+      const main = (await socket.call('session.create', {})).result.session_id
+      await socket.call('prompt.submit', { session_id: main, text: 'ask @checker' })
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params?.session_id === main)
+      const mainBackend = harness.host.lastPrompt().sessionId
+
+      // Refusals: no chat, unknown agent, empty text, itself.
+      assert.equal((await send({ to: 'checker', text: 'hi' })).delivered, false)
+      const unknown = await send({ fromSessionId: mainBackend, to: 'nobody', text: 'hi' })
+      assert.equal(unknown.delivered, false)
+      assert.match(unknown.reason, /@hermes, @checker/)
+      assert.equal((await send({ fromSessionId: mainBackend, to: 'checker', text: '  ' })).delivered, false)
+      assert.equal((await send({ fromSessionId: mainBackend, to: 'hermes', text: 'me?' })).delivered, false)
+
+      // Delivered: a chat on checker, titled after the sender, gets the message
+      // with the exact call that answers it, and checker's soul.
+      const sent = await send({ fromSessionId: mainBackend, to: '@checker', text: 'What does Gmail DLP hide?' })
+      assert.equal(sent.delivered, true)
+      assert.equal(sent.to, 'checker')
+      const thread = sent.session_id
+      assert.notEqual(thread, main)
+      await waitUntil(() => harness.host.lastPrompt().text.endsWith('DLP hide?'), 'the message reaches checker')
+      const delivered = harness.host.lastPrompt()
+      assert.match(delivered.text, /^\[Message from @hermes via message_agent\. To answer, call message_agent with to: "hermes" and session_id: "dsh-draft-/)
+      assert.match(delivered.text, /What does Gmail DLP hide\?$/)
+      assert.equal(harness.host.soulFor(delivered.sessionId), 'You check things.')
+      const listed = await socket.call('session.list', { profile: 'checker' })
+      assert.equal(listed.result.sessions.find(row => row.id === delivered.sessionId)?.title, 'Messages from @hermes')
+
+      // The same pair reuses its chat.
+      const again = await send({ fromSessionId: mainBackend, to: 'checker', text: 'And one more thing.' })
+      assert.equal(again.session_id, thread)
+      await waitUntil(() => harness.host.prompts().some(prompt => prompt.text.endsWith('one more thing.')), 'the second message reaches checker')
+
+      // checker answers into the chat that wrote to it, by the id it was given.
+      const answer = await send({ fromSessionId: delivered.sessionId, to: 'hermes', text: 'It hides sensitive mail.', sessionId: main })
+      assert.equal(answer.delivered, true)
+      assert.equal(answer.session_id, main)
+      await waitUntil(() => harness.host.lastPrompt().text.endsWith('sensitive mail.'), 'the answer reaches the main chat')
+      assert.equal(harness.host.lastPrompt().sessionId, mainBackend)
+      assert.match(harness.host.lastPrompt().text, /^\[Message from @checker via message_agent\. To answer, call message_agent with to: "checker" and session_id: "/)
+
+      // No chat may be prompted by id unless it wrote to the sender.
+      const other = (await socket.call('session.create', {})).result.session_id
+      const stray = await send({ fromSessionId: delivered.sessionId, to: 'hermes', text: 'hi', sessionId: other })
+      assert.equal(stray.delivered, false)
+      assert.match(stray.reason, /is not a chat of @hermes that wrote to this one/)
+
+      // A chat may send six messages per window, so two bots cannot loop forever.
+      let last
+      for (let count = 0; count < 5; count += 1) last = await send({ fromSessionId: mainBackend, to: 'checker', text: 'ping ' + count })
+      assert.equal(last.delivered, false)
+      assert.match(last.reason, /sent 6 messages in the last 10 minutes/)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
 test('profiles.configure, slash.exec, complete.slash and clarify.respond answer as Redde and Hermex expect', async () => {
   const harness = await boot()
   try {

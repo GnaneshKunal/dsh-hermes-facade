@@ -31,6 +31,7 @@ and keep the old evidence in the PR/CHANGELOG rather than deleting it silently.
 | **Goal** | `/goal` create/edit/pause/resume/clear and a goal snapshot | a real goal domain exists (`@deepseek-ai/dsh-goal`, `dsh-command-goal`) and `commands/execute` resolves a live agent | works: `command.dispatch` runs the host's `/goal`; `session.control.read` returns `{control:{goal:{title,status,turns_used,max_turns}}}`. `done`/`stop` map to clear; `wait`/`gate`/`draft`/`unwait` are refused. Loop/heartbeat are absent, and `session.control` stays unavailable | **PARTIAL / UPSTREAM** | goal works; a loop/heartbeat primitive is still missing |
 | **Goal loop / heartbeat** | Pause/Resume in the goal menu | no loop/heartbeat primitive; only the goal phase/activation exists | absent/null; controls must hide or refuse | **UPSTREAM** | a DSH loop/heartbeat domain; do not emulate it with a cron job |
 | **Bots** | create/configure a Profile-bot, hidden bot chats, soul | `agentPresets/*` is read-only; no profile store or writable soul | the facade keeps bots in `bots.json` and adds the soul through a DSH system-prompt section; per-bot tools, skills and MCP servers report `applied:false` | **SUPPORTED** (per-bot tools, skills, MCP servers: not applied) | — |
+| **Bot messaging** | an @mentioned agent is reached with the host's `message_agent` tool | no such tool; `dsh-interconnect` sends to session ids, not bots | the facade registers `message_agent` and delivers into the target bot's chat; answers go back by the chat id the message names | **SUPPORTED** (other machines: **NON-GOAL**, Desktop relay) | — |
 | **Side tasks (`/btw`, `/background`)** | side question and background runs | no DSH side-task/background primitive | `prompt.btw`/`prompt.background` absent | **UPSTREAM** | a DSH sidechain/background-job API |
 | **Delegated work** | subagent list/tail/interrupt | subagent sessions exist; their live events/tail do not | absent | **UPSTREAM** | subagent event/tail API |
 | **Chat edit / regenerate / retry / undo / clear / `/rollback`** | rewind the transcript and re-run | no user transcript-truncation or checkpoint primitive | these controls append or answer 404/400 | **UPSTREAM** | a DSH transcript truncate/rewind primitive |
@@ -117,6 +118,15 @@ DSH's `agentPresets/*` is read-only and has no writable soul, so the facade keep
 the bots itself (`bots.json` in its state directory) and gives a bot's chat its soul
 through one DSH system-prompt section. Tools, skills and MCP servers cannot be set
 per bot and report `applied:false`.
+
+Agents reach each other with `message_agent`, the tool Hermex's @mention note
+names. DSH has no such tool and `dsh-interconnect` addresses sessions, not bots, so
+the facade registers it in DSH (`host.agentTool`) and delivers through the same
+draft and prompt path as the phone: one chat per (sender, target) pair, titled
+"Messages from @sender", a header naming the call that answers, answers only to a
+chat that wrote first, and six messages per chat per ten minutes. The answer
+arrives as a new turn in the sender's chat, not as the tool's result. Messaging a
+bot on another machine (`@name@connection`) stays a Desktop relay feature.
 
 ## 4. Non-goals, restated
 

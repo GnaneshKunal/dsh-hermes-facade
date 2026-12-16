@@ -52,6 +52,7 @@ import { createBotStore, DEFAULT_PROFILE } from './bots.mjs'
 import { soulOf } from './profiles.mjs'
 import { commandsOf, modelOptionsOf, sessionRowOf, transcriptRowOf } from './shapes.mjs'
 import { createForeignTurns } from './foreign.mjs'
+import { createAgentMessenger } from './messaging.mjs'
 import { createTurnRunner, infoPayload } from './turn.mjs'
 import { acceptUpgrade } from './ws.mjs'
 
@@ -578,6 +579,12 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     backend, hub, runner, requests, sessions, uploadsDir: uploads, botsDir: botFolders, host, foreign, bots, bumpRevision, logger,
     transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
   })
+  // Hermex tells an @mentioned agent to use message_agent, a Hermes host tool;
+  // the facade registers it in DSH and delivers through the phone's own path.
+  const messenger = createAgentMessenger({ sessions, bots, dispatch: methods.dispatch })
+  const disposeAgentTool = typeof host?.agentTool === 'function'
+    ? host.agentTool(input => messenger.send(input))
+    : undefined
 
   /**
    * Directories the in-chat Files browser may read.
@@ -2001,6 +2008,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      */
     close() {
       disposeSoul?.()
+      disposeAgentTool?.()
       runner.dispose()
       foreign?.dispose()
       changes.dispose()
