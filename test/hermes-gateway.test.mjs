@@ -979,7 +979,9 @@ test('bots: create, list, open the Bot Chat, edit, avatar, soul and delete, as R
       assert.equal(pellyRow.is_default, false)
       assert.equal(pellyRow.model, 'deepseek-v4-pro')
       assert.equal(pellyRow.has_avatar, false)
-      assert.equal(pellyRow.canonical_session, undefined)
+      // No Bot Chat yet: null, as Hermes sends a ProfileRow without one.
+      assert.equal(pellyRow.canonical_session, null)
+      assert.equal(pellyRow.path.endsWith('/pelly'), true)
 
       // The look, revision-checked: a stale write is a conflict, not an overwrite.
       const look = await socket.call('profiles.configure', {
@@ -1051,7 +1053,11 @@ test('bots: create, list, open the Bot Chat, edit, avatar, soul and delete, as R
       assert.equal((await api(harness.base, '/api/profiles/pelly/soul', { cookie })).json.content, 'You are Pelly. Codeword PELICAN.')
       assert.equal((await api(harness.base, '/api/profiles/pelly/soul', { method: 'PUT', cookie, body: { content: 'New soul.' } })).status, 200)
       assert.equal(harness.host.soulFor(chatId), '')
-      assert.deepEqual((await api(harness.base, '/api/profiles', { cookie })).json.profiles, ['default', 'pelly', 'quill'])
+      // Rows as Hermes sends them (`_profile_to_dict`), not bare names.
+      const httpProfiles = (await api(harness.base, '/api/profiles', { cookie })).json.profiles
+      assert.deepEqual(httpProfiles.map(row => row.name), ['default', 'pelly', 'quill'])
+      assert.deepEqual(httpProfiles.map(row => row.is_default), [true, false, false])
+      assert.equal(httpProfiles[1].path.endsWith('/pelly'), true)
       assert.equal((await api(harness.base, '/api/profiles/default', { method: 'DELETE', cookie })).status, 400)
       assert.equal((await api(harness.base, '/api/profiles/pelly', { method: 'DELETE', cookie })).json.ok, true)
       assert.equal((await api(harness.base, '/api/profiles/pelly', { method: 'DELETE', cookie })).status, 404)
@@ -3577,7 +3583,7 @@ test('session.control.read reports the goal and no loop or heartbeat', async () 
     try {
       const reply = await socket.call('session.control.read', { session_id: 'sess-mock', profile: 'default' })
       assert.equal(reply.error, undefined)
-      assert.deepEqual(reply.result, { control: { goal: { title: 'Ship the facade', status: 'active', turns_used: 2, max_turns: 8 } } })
+      assert.deepEqual(reply.result, { control: { goal: { title: 'Ship the facade', status: 'active', turns_used: 2, max_turns: 8 }, revision: '', updated_at: 0 } })
       // DSH has no loop or heartbeat domain: the keys stay absent, so the phone
       // draws no rows and offers no Pause or Resume for them.
       assert.equal('loop' in reply.result.control, false)
@@ -3603,7 +3609,7 @@ test('session.control.read reports an empty control when no goal is current', as
     try {
       const reply = await socket.call('session.control.read', { session_id: 'sess-mock' })
       assert.equal(reply.error, undefined)
-      assert.deepEqual(reply.result, { control: {} })
+      assert.deepEqual(reply.result, { control: { revision: '', updated_at: 0 } })
     } finally {
       socket.ws.close()
     }
@@ -3734,6 +3740,8 @@ test('a goal dispatch publishes one session.control.update with the mapped goal'
       // menu; loop and heartbeat have no DSH domain and stay absent.
       assert.deepEqual(frame.params.payload.control, {
         goal: { title: 'Ship the goal polish', status: 'paused', turns_used: 1, max_turns: 6 },
+        revision: '',
+        updated_at: 0,
       })
       assert.equal('loop' in frame.params.payload.control, false)
       assert.equal('heartbeat' in frame.params.payload.control, false)
@@ -3758,10 +3766,10 @@ test('a no-goal read and a clear report an empty control', async () => {
     try {
       const read = await socket.call('session.control.read', { session_id: 'sess-mock' })
       assert.equal(read.error, undefined)
-      assert.deepEqual(read.result, { control: {} })
+      assert.deepEqual(read.result, { control: { revision: '', updated_at: 0 } })
       await socket.call('command.dispatch', { name: 'goal', arg: 'clear', session_id: 'sess-mock' })
       const frame = await socket.waitFor(entry => entry.params?.type === 'session.control.update')
-      assert.deepEqual(frame.params.payload, { control: {} })
+      assert.deepEqual(frame.params.payload, { control: { revision: '', updated_at: 0 } })
       assert.equal('loop' in frame.params.payload.control, false)
       assert.equal('heartbeat' in frame.params.payload.control, false)
     } finally {
@@ -4940,4 +4948,67 @@ test('a switch made during a turn is not undone by the frame that ends it', asyn
     assert.equal('yolo' in last, false)
     assert.equal('approval_mode' in last, false)
   })
+})
+
+test('the Hermes mobile app\'s startup reads: every field it requires, as Hermes sends them', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie, { advertise: false })
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      // The app closes the socket on `server_requests: true`; Hermes lists them.
+      const capabilities = await socket.call('client.capabilities', { server_requests: true })
+      assert.deepEqual(capabilities.result.server_requests, ['approval', 'clarify'])
+      assert.equal(capabilities.result.ok, true)
+      assert.equal(capabilities.result.device_bridge, false)
+
+      // A bot row carries `path` (its folder) and the rest of ProfileRow.
+      await socket.call('profiles.create', { name: 'pelly', description: 'a pelican' })
+      const listed = await socket.call('profiles.list', { profile: 'default' })
+      const pelly = listed.result.profiles.find(row => row.name === 'pelly')
+      assert.equal(pelly.path, join(harness.botsDir, 'pelly'))
+      assert.equal(pelly.skill_count, 0)
+      assert.equal(pelly.last_session, null)
+      assert.equal(listed.result.bot_mode_protocol, true)
+
+      // Features DSH lacks read as empty, not as -32601.
+      assert.deepEqual((await socket.call('delegation.status', { profile: 'pelly' })).result,
+        { active: [], paused: false, max_spawn_depth: 0, max_concurrent_children: 0 })
+      assert.deepEqual((await socket.call('process.list', { session_id: 'sess-mock' })).result, { processes: [] })
+      assert.deepEqual((await socket.call('rollback.list', { session_id: 'sess-mock' })).result, { enabled: false, checkpoints: [] })
+      assert.equal((await socket.call('gateway.capabilities', {})).result.resumed_handshake, false)
+    } finally {
+      socket.ws.close()
+    }
+
+    // Every transcript row has the wire row's fields; the page names the
+    // profile asked for, and says whether older rows exist.
+    const page = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=2&offset=0&profile=default', { cookie })
+    assert.equal(page.status, 200)
+    assert.equal(page.json.profile, 'default')
+    for (const row of page.json.messages) {
+      for (const key of ['session_id', 'api_content', 'active', 'compacted', 'observed', 'display_kind', 'message_uid']) {
+        assert.equal(Object.hasOwn(row, key), true, 'message row lacks ' + key)
+      }
+      assert.equal(row.session_id, 'sess-mock')
+      assert.equal(row.active, 1)
+    }
+    assert.equal(typeof page.json.pagination.has_more, 'boolean')
+    assert.equal(page.json.pagination.next_cursor, null)
+
+    // A bot's list is its own chats, never the main profile's.
+    const main = await api(harness.base, '/api/sessions?archived=include&limit=100&offset=0&order=recent&profile=default', { cookie })
+    assert.ok(main.json.sessions.some(row => row.id === 'sess-mock'))
+    for (const key of ['message_count', 'is_active', 'input_tokens', 'git_branch', '_lineage_root_id']) {
+      assert.equal(Object.hasOwn(main.json.sessions[0], key), true, 'session row lacks ' + key)
+    }
+    const bot = await api(harness.base, '/api/sessions?archived=include&limit=100&offset=0&order=recent&profile=pelly', { cookie })
+    assert.equal(bot.json.sessions.some(row => row.id === 'sess-mock'), false)
+    const unknown = await api(harness.base, '/api/sessions?profile=nobody', { cookie })
+    assert.deepEqual(unknown.json.sessions, [])
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
 })

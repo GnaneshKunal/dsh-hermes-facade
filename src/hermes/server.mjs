@@ -41,6 +41,7 @@ import {
   ensureInstallId,
   meBody,
   PROFILE_NAME,
+  profileRow,
   profilesActiveBody,
   readCookie,
   sessionCookies,
@@ -50,6 +51,7 @@ import {
 } from './protocol.mjs'
 import { createSessionRegistry } from './sessions.mjs'
 import { createBotStore, DEFAULT_PROFILE } from './bots.mjs'
+import { completeMessagePage, completeSessionRow, httpProfileRow } from './upstream-shapes.mjs'
 import { soulOf } from './profiles.mjs'
 import { commandsOf, modelOptionsOf, sessionRowOf, transcriptRowOf } from './shapes.mjs'
 import { createForeignTurns } from './foreign.mjs'
@@ -842,7 +844,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     return {
       sessions: rows.slice(offset, offset + limit).map(row => {
         const shaped = sessionRowOf(row)
-        return { ...shaped, profile: sessions.profileOf(shaped.id) }
+        return completeSessionRow({ ...shaped, profile: sessions.profileOf(shaped.id) })
       }),
       total,
       limit,
@@ -891,12 +893,12 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     // A chat the user has not sent in yet has no DSH session; its transcript is
     // empty rather than a 404, which the client would treat as a failed read.
     if (sessions.isDraft(sessionId) && sessions.resolve(sessionId) === sessionId) {
-      return {
+      return completeMessagePage({
         session_id: sessionId,
-        profile: 'default',
+        profile: pageProfile(sessionId, url),
         messages: [],
         pagination: { limit: 0, offset: 0, order: 'latest', returned: 0 },
-      }
+      })
     }
     const order = url.searchParams.get('order') === 'oldest' ? 'oldest' : 'latest'
     const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get('limit') ?? '500', 10) || 500, 1), 500)
@@ -1005,12 +1007,29 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     const page = order === 'latest'
       ? display.slice(start, end)
       : display.slice(start, Math.min(start + limit, display.length))
-    return {
+    const pagination = { limit, offset, order, returned: page.length }
+    // Older rows exist before this newest page. Paging stays by offset: there
+    // is no cursor to hand out.
+    if (order === 'latest') pagination.has_more = start > 0
+    return completeMessagePage({
       session_id: sessionId,
-      profile: 'default',
+      profile: pageProfile(sessionId, url),
       messages: page,
-      pagination: { limit, offset, order, returned: page.length },
-    }
+      pagination,
+    })
+  }
+
+  /**
+   * The profile a transcript page is stamped with: the one asked for, as
+   * Hermes does (the Hermes app refuses a page stamped with another), else the
+   * chat's own.
+   * @param {string} sessionId session id.
+   * @param {URL} url request url.
+   * @returns {string} profile name.
+   */
+  function pageProfile(sessionId, url) {
+    const asked = url.searchParams.get('profile')
+    return typeof asked === 'string' && asked.length > 0 && asked !== 'all' ? asked : sessions.profileOf(sessionId)
   }
 
   /**
@@ -1178,7 +1197,16 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       return
     }
     if (method === 'GET' && path === '/api/profiles') {
-      sendJson(res, 200, { profiles: [profilesActiveBody().active, ...bots.list().map(bot => bot.name)], active: 'default' })
+      // Rows as Hermes sends them (`_profile_to_dict`); every field is
+      // optional to Hermex (`ProfileSummary`), and the Hermes app requires them.
+      sendJson(res, 200, {
+        profiles: [
+          httpProfileRow(DEFAULT_PROFILE, profileRow().path, true),
+          ...bots.list().map(bot => httpProfileRow(bot.name, join(botFolders, bot.name), false)),
+        ],
+        active: DEFAULT_PROFILE,
+        unfinished_deletes: [],
+      })
       return
     }
     // Deleting a bot (both apps; never the main profile). Its chats stay in
@@ -1665,7 +1693,14 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     }
 
     if (method === 'GET' && path === '/api/sessions') {
-      sendJson(res, 200, await sessionPage(url))
+      // `profile=` names whose chats to list, as on Hermes; a bot's list is its
+      // own chats, never the main profile's under the bot's name.
+      const profile = url.searchParams.get('profile') ?? DEFAULT_PROFILE
+      if (profile !== 'all' && profile !== DEFAULT_PROFILE && !bots.has(profile)) {
+        sendJson(res, 200, { sessions: [], total: 0, limit: 0, offset: 0, storage: {} })
+        return
+      }
+      sendJson(res, 200, await sessionPage(url, profile))
       return
     }
     // The cross-profile list (Hermes 0.21+): Redde reads it with All Profiles
