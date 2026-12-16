@@ -152,7 +152,9 @@ export function createFastMode({ host, preset, fetchImpl = globalThis.fetch, por
    * @returns {Promise<boolean>} enabled.
    */
   async function installed() {
-    if (now() - installedAt < CACHE_MS) return installedValue
+    // Only a yes is reused: right after Discover installs the plugin, Fast
+    // must not stay refused for the rest of the cache window.
+    if (installedValue && now() - installedAt < CACHE_MS) return true
     let bundles = []
     try {
       bundles = await host?.plugins?.listBundles?.() ?? []

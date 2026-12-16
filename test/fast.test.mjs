@@ -112,3 +112,12 @@ test('an installed plugin with no relay answering is refused, not guessed', asyn
   const fast = createFastMode({ host: hostWith([PLUGIN]), fetchImpl: async () => { throw new Error('ECONNREFUSED') }, ports: [8791] })
   await assert.rejects(fast.set('s1', 'openrouter', true), /relay is not answering/)
 })
+
+test('a plugin installed after a refusal is seen at once', async () => {
+  const bundles = []
+  const relay = relayOf()
+  const fast = createFastMode({ host: hostWith(bundles), fetchImpl: relay.fetchImpl, ports: [8791] })
+  await assert.rejects(fast.set('s1', 'openrouter', true), /dsh-openrouter-plus/)
+  bundles.push(PLUGIN)
+  assert.equal(await fast.set('s1', 'openrouter', true), true)
+})
