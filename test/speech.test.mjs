@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -8,6 +9,7 @@ import { resolveConfig } from '../src/config.mjs'
 import { createSpeech, cutSentences, wavOf } from '../src/hermes/speech.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
 import { createFacadeServer } from '../src/server.mjs'
+import { createSettingsHandler, SETTINGS_PREFIX } from '../src/settings-api.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
 
 const QWEN = 'qwen/qwen-audio-3.1-tts-flash'
@@ -219,4 +221,66 @@ test('the slash panel lists /voice and slash.exec runs it', async () => {
     ws.close()
     await closed
   } finally { await app.close() }
+})
+
+/** DSH's textToSpeech service, as 0.3 exposes it. */
+function fakeHostSpeech(phase = 'ready') {
+  return {
+    snapshot: () => ({ selected: 'deepseek-tts', providers: [{ id: 'deepseek-tts', name: 'DeepSeek', audio: { sampleRate: 16000 }, voices: ['stella', 'tide'], availability: { phase } }] }),
+    resolve: request => request,
+    async * synthesize(spec) { assert.equal(spec.voice, 'tide'); yield new Uint8Array([9, 0]) },
+  }
+}
+
+test('DSH\'s own voice is offered and speaks without OpenRouter', async () => {
+  const { speech, spoken } = service({ hostSpeech: () => fakeHostSpeech() })
+  assert.equal((await speech.describe()).models[0].id, 'dsh/deepseek-tts')
+  await speech.command('model dsh/deepseek-tts tide')
+  const { wav, provider } = await speech.speak('Hi.')
+  assert.equal(wav.readUInt32LE(24), 16000)
+  assert.equal(provider, 'dsh/deepseek-tts (tide)')
+  assert.equal(spoken.length, 0)
+  // It is still offered when OpenRouter's list cannot be read.
+  const offline = service({ hostSpeech: () => fakeHostSpeech(), fetch: async () => { throw new Error('offline') } })
+  assert.equal((await offline.speech.describe()).models.length, 1)
+  await assert.rejects(service({ model: 'dsh/deepseek-tts', voice: 'tide' }).speech.speak('Hi.'), /read-aloud plugin/)
+  await assert.rejects(service({ model: 'dsh/deepseek-tts', voice: 'tide', hostSpeech: () => fakeHostSpeech('unavailable') }).speech.speak('Hi.'), /sign-in/)
+})
+
+test('the Settings API answers only a signed-in peer, and changes the same choice /voice does', async t => {
+  const { speech } = service()
+  const handler = createSettingsHandler({ speech, logger: quiet })
+  let peer = {}
+  const server = createServer((req, res) => handler(req, res, peer))
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const call = async (path, body, type = 'application/json') => {
+    const response = await fetch('http://127.0.0.1:' + server.address().port + SETTINGS_PREFIX + path,
+      body === undefined ? {} : { method: 'POST', headers: { 'content-type': type }, body: JSON.stringify(body) })
+    return { status: response.status, json: await response.json() }
+  }
+  const page = await call('/voice')
+  assert.deepEqual(page.json.current, { model: QWEN, voice: 'Emily_v3.1' })
+  assert.equal(page.json.models.length, 4)
+  assert.match((await call('/voice/sample', { model: GEMINI, voice: 'Kore' })).json.audio, /^data:audio\/wav;base64,UklGR/)
+  assert.equal(speech.current.model, QWEN, 'playing a sample changes nothing')
+  assert.equal((await call('/voice', { model: GEMINI, voice: 'Kore' })).status, 200)
+  assert.deepEqual(speech.current, { model: GEMINI, voice: 'Kore' })
+  const refused = await call('/voice', { model: BLOCKED, voice: 'x' })
+  assert.equal(refused.status, 400)
+  assert.match(refused.json.error, /guardrails/)
+  assert.equal((await call('/voice', { model: GEMINI, voice: 'nobody' })).status, 400)
+  assert.equal((await call('/voice', { model: GEMINI, voice: 'Kore' }, 'text/plain')).status, 415)
+  assert.deepEqual((await call('/voice/reset', {})).json.current, { model: QWEN, voice: 'Emily_v3.1' })
+  peer = undefined
+  assert.equal((await call('/voice')).status, 401)
+})
+
+test('the mounted name is the package name, which DSH needs to find the page', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+  const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.equal(/\n\s+name: '([^']+)'/.exec(patch)[1], manifest.name)
+  assert.equal(/\n\s+id: '([^']+)'/.exec(client)[1], manifest.name)
+  assert.ok(manifest.files.includes('client.js'))
 })

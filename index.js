@@ -5,13 +5,14 @@
  * stock Hermex iOS app can drive this DeepSeek Harness. Nothing is registered
  * on dsh's :3080 origin.
  *
- * @module @gnanesh/dsh-hermes-facade
+ * @module dsh-hermes-facade
  */
 
 import { resolveConfig } from './src/config.mjs'
 import { createDshHost } from './src/host.mjs'
 import { createFacadeServer } from './src/server.mjs'
 import { createGatewayServer } from './src/hermes/server.mjs'
+import { createSettingsHandler, SETTINGS_PREFIX } from './src/settings-api.mjs'
 
 /** Plugin name used by the loader patch. */
 export const name = 'hermes-facade'
@@ -100,6 +101,15 @@ async function mount(ctx, config, logger) {
       logger.warn?.('hermes-gateway: not mounted: ' + String(error?.stack ?? error))
       gateway = undefined
     }
+  }
+
+  // The page in DSH's Settings (client.js) talks to DSH's own web server. A
+  // composition without one (headless, the TUI) never runs this.
+  if (gateway !== undefined && typeof ctx.inject === 'function') {
+    const handler = createSettingsHandler({ speech: gateway.speech, logger })
+    ctx.inject(['webServer'], scope => {
+      scope.effect(() => scope.webServer.register({ kind: 'prefix', path: SETTINGS_PREFIX, handler, auth: 'required' }))
+    })
   }
 
   // Return the close promise: on a hot reload cordis awaits the disposer

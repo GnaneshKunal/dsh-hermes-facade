@@ -590,6 +590,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     voice: config.speechVoice ?? DEFAULT_SPEECH_VOICE,
     keyEnv: config.speechKeyEnv ?? 'OPENROUTER_API_KEY',
     resolveKey: async ref => host?.credential?.(ref),
+    hostSpeech: () => host?.textToSpeech?.(),
     logger,
   })
   const methods = createMethods({
@@ -1424,7 +1425,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         if (gone.signal.aborted) return
         if (error instanceof SpeechError) { sendJson(res, error.statusCode, { detail: error.message }); return }
         logger.warn?.('hermes-gateway: speech failed: ' + String(error?.stack ?? error))
-        sendJson(res, 502, { detail: 'OpenRouter could not be reached' })
+        sendJson(res, 502, { detail: 'The speech service could not be reached' })
       }
       return
     }
@@ -2048,6 +2049,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     installId,
     replayEpoch,
     hub,
+    speech,
     runner,
     methods,
     requests,

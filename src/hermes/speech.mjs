@@ -1,13 +1,14 @@
 /**
- * Spoken replies: text in, speech out, through OpenRouter's speech models.
+ * Spoken replies: text in, speech out, through OpenRouter's speech models or
+ * DSH's own synthesis.
  *
- * DeepSeek Harness has no speech synthesis, so this is the facade's own: it
- * calls `POST /audio/speech` with the OpenRouter key DSH already holds. Every
- * model is asked for PCM, the one format all of them can send (Gemini's have
+ * OpenRouter is called at `POST /audio/speech` with the key DSH already holds.
+ * DSH 0.3's read-aloud bundle adds `ctx.textToSpeech` (DeepSeek's voices); its
+ * provider is offered as the model `dsh/<provider>`. Every OpenRouter model is asked for PCM, the one format all of them can send (Gemini's have
  * no MP3), and a caller that wants a file gets that PCM in a WAV container.
  *
  * The phone has no model picker for this voice, so the choice is made with
- * `/voice` in a chat and kept in `speech.json` in the state directory.
+ * `/voice` in a chat or on the facade's page in DSH's Settings, and kept in `speech.json` in the state directory.
  *
  * @module dsh-hermes-facade/src/hermes/speech
  */
@@ -38,6 +39,9 @@ const LIST_LIMIT = 60
 
 /** PCM rate when the provider does not state one. */
 const DEFAULT_RATE = 24_000
+
+/** Model id prefix of DSH's own synthesis provider. */
+const DSH_PREFIX = 'dsh/'
 
 /** The command as the phone's slash panel lists it. */
 export const VOICE_COMMAND = {
@@ -127,12 +131,13 @@ function refusalOf(status, body, model) {
  * @param {string} options.voice configured voice ('' for none).
  * @param {string} options.keyEnv credential reference of the OpenRouter key.
  * @param {(ref: string) => Promise<string|undefined>} options.resolveKey reads a credential.
+ * @param {() => object|undefined} [options.hostSpeech] reads DSH's `textToSpeech` service.
  * @param {typeof fetch} [options.fetch] HTTP client.
  * @param {number} [options.stallMs] longest provider silence.
  * @param {object} [options.logger] logger.
  * @returns {object} service.
  */
-export function createSpeech({ dir, model, voice, keyEnv, resolveKey, fetch: request = fetch, stallMs = STALL_MS, logger = console }) {
+export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech = () => undefined, fetch: request = fetch, stallMs = STALL_MS, logger = console }) {
   const file = join(dir, 'speech.json')
   const configured = { model, voice }
   let current = readChoice() ?? configured
@@ -172,6 +177,10 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, fetch: req
    * @returns {AsyncGenerator<{rate: number, channels: number, pcm: Buffer}>} audio.
    */
   async function * stream(text, { signal, choice = current } = {}) {
+    if (choice.model.startsWith(DSH_PREFIX)) {
+      yield * hostStream(text, choice, signal)
+      return
+    }
     const key = await resolveKey(keyEnv)
     if (typeof key !== 'string' || key.length === 0) {
       throw new SpeechError('No OpenRouter key: set ' + keyEnv + ' in DSH (Settings, Models) to read replies aloud.')
@@ -217,6 +226,39 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, fetch: req
   }
 
   /**
+   * Speak one text through DSH's own provider.
+   * @param {string} text text.
+   * @param {{model: string, voice: string}} choice voice.
+   * @param {AbortSignal} [signal] stops the synthesis.
+   * @returns {AsyncGenerator<{rate: number, channels: number, pcm: Buffer}>} audio.
+   */
+  async function * hostStream(text, choice, signal) {
+    const service = hostSpeech()
+    const provider = hostProvider()
+    if (provider === undefined || DSH_PREFIX + provider.id !== choice.model) {
+      throw new SpeechError('DSH\'s own voice is not available. Turn on its read-aloud plugin, or pick another model.')
+    }
+    if (provider.availability?.phase === 'unavailable') {
+      throw new SpeechError(provider.name + ' needs a DeepSeek sign-in or API key in DSH.')
+    }
+    try {
+      const spec = service.resolve({ text, ...(choice.voice.length > 0 ? { voice: choice.voice } : {}) })
+      for await (const chunk of service.synthesize(spec, signal ?? new AbortController().signal)) {
+        if (chunk.length > 0) yield { rate: provider.audio.sampleRate, channels: 1, pcm: Buffer.from(chunk) }
+      }
+    } catch (error) {
+      if (signal?.aborted === true) throw error
+      throw new SpeechError(provider.name + ' could not speak: ' + String(error?.message ?? error).slice(0, 300))
+    }
+  }
+
+  /** @returns {object|undefined} the synthesis provider DSH is set up with. */
+  function hostProvider() {
+    const seen = hostSpeech()?.snapshot()
+    return seen?.providers.find(entry => entry.id === seen.selected)
+  }
+
+  /**
    * Speak one text whole.
    * @param {string} text text.
    * @param {object} [options] as for stream.
@@ -240,10 +282,26 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, fetch: req
   }
 
   /**
-   * The speech models OpenRouter serves.
+   * Every model on offer, DSH's own first. Without OpenRouter's list, DSH's
+   * provider is still offered.
    * @returns {Promise<Array<{id: string, name: string, voices: string[]}>>} models.
    */
   async function models() {
+    const own = hostProvider()
+    const rows = own === undefined ? [] : [{ id: DSH_PREFIX + own.id, name: own.name + ' (built into DSH)', voices: [...own.voices] }]
+    try {
+      return [...rows, ...await openRouterModels()]
+    } catch (error) {
+      if (rows.length === 0) throw error
+      return rows
+    }
+  }
+
+  /**
+   * The speech models OpenRouter serves.
+   * @returns {Promise<Array<{id: string, name: string, voices: string[]}>>} models.
+   */
+  async function openRouterModels() {
     if (catalog !== undefined && Date.now() - catalogAt < CATALOG_TTL_MS) return catalog
     let rows
     try {
@@ -274,11 +332,31 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, fetch: req
       await speak('Hello.', { choice })
     } catch (error) {
       if (!(error instanceof SpeechError)) logger.warn?.('hermes-gateway: voice check failed: ' + String(error?.message ?? error))
-      const why = error instanceof SpeechError ? error.message : 'OpenRouter could not be reached.'
+      const why = error instanceof SpeechError ? error.message : 'The speech service could not be reached.'
       throw new SpeechError(why + ' Still using ' + labelOf(current) + '.')
     }
     keep(choice)
     return 'Replies are now read by ' + labelOf(choice) + '.'
+  }
+
+  /**
+   * What the Settings page draws.
+   * @returns {Promise<object>} current and configured choice, and the models.
+   */
+  async function describe() {
+    return { current, configured, models: await models() }
+  }
+
+  /**
+   * Check a choice the Settings page sent against what is on offer.
+   * @param {{model?: unknown, voice?: unknown}} wanted choice.
+   * @returns {Promise<{model: string, voice: string}>} choice.
+   */
+  async function choiceOf({ model: id, voice: name = '' }) {
+    const row = (await models()).find(entry => entry.id === id)
+    if (row === undefined) throw new SpeechError('That model is not on offer.')
+    if (row.voices.length === 0 ? name !== '' : !row.voices.includes(name)) throw new SpeechError(row.id + ' has no such voice.')
+    return { model: row.id, voice: name }
   }
 
   /**
@@ -296,6 +374,7 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, fetch: req
         '- `/voice voices` lists its voices, `/voice <name>` picks one',
         '- `/voice models` lists the models, `/voice model <id>` picks one',
         '- `/voice reset` goes back to the configured voice',
+        '- or use Settings → Hermes Facade in DSH',
         '',
         'In Redde, choose Settings → Voice → Hermes to hear it.',
       ].join('\n')
@@ -332,7 +411,7 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, fetch: req
       row.voices.find(name => /^en[-_]|[-_]en$|^a[fm]_/i.test(name)) ?? row.voices[0] ?? ''
   }
 
-  return { stream, speak, command, get current() { return current } }
+  return { stream, speak, command, describe, change, choiceOf, configured, get current() { return current } }
 }
 
 /**

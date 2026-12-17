@@ -2069,6 +2069,15 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
     },
 
     /**
+     * DSH's own speech synthesis (`ctx.textToSpeech`, DSH 0.3's read-aloud
+     * bundle). Read per use, because the bundle can be turned on or off.
+     * @returns {object|undefined} service.
+     */
+    textToSpeech() {
+      return typeof ctx.get === 'function' ? ctx.get('textToSpeech') : undefined
+    },
+
+    /**
      * Transcribe one complete recording through the host's speech Remote.
      *
      * The speech controller owns the intake rules: it accepts canonical base64

@@ -49,12 +49,17 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   Hermes, replies are read by an OpenRouter speech model, by default
   `qwen/qwen-audio-3.1-tts-flash` with the voice `Emily_v3.1`, using the
   `OPENROUTER_API_KEY` DSH already holds. `/api/audio/speak-stream` streams PCM as it is
-  made and `POST /api/audio/speak` answers a WAV. Redde has no picker for this voice, so
-  `/voice` in a chat lists and changes the model and voice; a choice is tried first and
-  kept only if it speaks. `speechModel`, `speechVoice` and `speechKeyEnv` set the
-  defaults. The text of each spoken reply goes to OpenRouter. Before this, the speech
+  made and `POST /api/audio/speak` answers a WAV. With DSH 0.3's read-aloud plugin, DSH's
+  own DeepSeek voices can be chosen too. Redde has no picker for this voice, so it is
+  chosen in DSH or with `/voice` in a chat; a choice is tried first and kept only if it
+  speaks. `speechModel`, `speechVoice` and `speechKeyEnv` set the
+  defaults. The text of each spoken reply goes to the chosen provider. Before this, the speech
   socket was answered as a chat socket, and Redde waited for audio that never came
   before using its built-in voice.
+- **A Hermes Facade page in DSH's Settings.** It lists the speech models and their voices,
+  plays a sample of each, and sets the one that reads replies. It is the facade's first
+  page in DSH; the plugin is now mounted as `dsh-hermes-facade`, its package name, because
+  DSH finds a plugin's page by that name. Restart DSH after updating.
 - **`message_agent` (Hermes listener).** When you @mention a bot, Hermex tells the
   agent to use `message_agent`, a Hermes host tool DSH does not have. The facade now
   registers it as a DSH tool. A message starts a turn in the target bot's chat

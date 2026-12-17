@@ -13,7 +13,7 @@
 
 - insert:
     - id: hermes-facade
-      name: '@gnanesh/dsh-hermes-facade'
+      name: 'dsh-hermes-facade'
       config:
         enabled: true
         port: 9120
@@ -33,8 +33,8 @@
         # price; `fastest` lets a priority (premium) endpoint win
         # fastPreset: fastest
         # the OpenRouter model and voice that read replies aloud when Redde's
-        # voice is Hermes, and the DSH credential with the key. `/voice` in a
-        # chat changes the first two without a restart.
+        # voice is Hermes, and the DSH credential with the key. Settings ->
+        # Hermes Facade, or `/voice` in a chat, changes the first two.
         # speechModel: qwen/qwen-audio-3.1-tts-flash
         # speechVoice: Emily_v3.1
         # speechKeyEnv: OPENROUTER_API_KEY
