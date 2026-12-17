@@ -46,7 +46,7 @@ and keep the old evidence in the PR/CHANGELOG rather than deleting it silently.
 | **Dropped model switch** | a notice when a requested model switch is dropped | no event when a switch is dropped | silent | **UPSTREAM** | a `model_switch.dropped` (or similar) event |
 | **Session delete** | remove a session | no delete primitive | honest 400 | **UPSTREAM** | a DSH session-delete primitive |
 | **Move-to-Hermes import** | inject an exported transcript | DSH cannot inject a transcript | honest 400 | **UPSTREAM** | a DSH transcript-import primitive |
-| **Spoken replies (TTS)** | `/api/audio/speak` | no synthesis primitive | 404 | **UPSTREAM** | a DSH speech-synthesis Remote |
+| **Spoken replies (TTS)** | `/api/audio/speak` | `ctx.textToSpeech` (DSH 0.3's read-aloud bundle): DeepSeek's two voices | a speech model on one of DSH's OpenAI-compatible providers, or DSH's own voices (Settings → Hermes Facade, `/voice`) | **SUPPORTED** | nothing |
 | **Skills disable toggle** | turn a skill off | DSH has no skill-disable primitive | 400 with the reason | **UPSTREAM** | a DSH skill enable/disable API |
 | **Memory USER.md / soul** | a user profile and a Profile SOUL.md | DSH has no user-profile file; the SOUL path is absent; only `$DSH_HOME/AGENTS.md` is real | MEMORY.md reads/writes; USER/soul keep 404 | **UPSTREAM** | DSH user-profile and SOUL files (or a documented equivalent) |
 | **Fast** | model control | DSH has no fast mode | through dsh-openrouter-plus: the chat's throughput preset on its relay (`fastPreset`); otherwise a key-level refusal that names the plugin | **SUPPORTED** (OpenRouter chats, with the plugin) | a DSH primitive, for other providers |
@@ -132,7 +132,7 @@ bot on another machine (`@name@connection`) stays a Desktop relay feature.
 ## 4. Non-goals, restated
 
 Kanban, push/Live Activity, the bot screen (`display.*`), Move-to-Hermes import,
-spoken replies without a DSH TTS primitive, provider quota, dashboard themes,
+provider quota, dashboard themes,
 `config/defaults|schema`, `model/info`, and session stats/prune are outside the
 host contract. They are not bugs and should not be half-implemented.
 

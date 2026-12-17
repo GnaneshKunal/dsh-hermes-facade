@@ -2057,6 +2057,46 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
     },
 
     /**
+     * Read one secret by its credential reference, the way DSH's own model
+     * providers do. The environment answers only where no provider is mounted.
+     * @param {string} ref environment-variable-shaped name.
+     * @returns {Promise<string|undefined>} value.
+     */
+    async credential(ref) {
+      const credentials = typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
+      if (credentials === undefined) return process.env[ref]
+      return (await credentials.resolve(ref))?.value
+    },
+
+    /**
+     * The model providers DSH is set up with that speak OpenAI's API at a known
+     * address, so they can be asked for speech with the key DSH holds for them.
+     * @returns {Promise<Array<{id: string, name: string, baseUrl: string, keyEnv?: string}>>} providers.
+     */
+    async speechProviders() {
+      const described = await invoke('settings', 'describe', {})
+      const view = (Array.isArray(described?.namespaces) ? described.namespaces : []).find(entry => entry?.ns === 'llm-pi-ai')
+      return Object.entries(view?.value?.providers ?? {}).flatMap(([id, entry]) => {
+        if (!/^https?:\/\//.test(entry?.baseURL ?? '') || !String(entry.api ?? '').startsWith('openai')) return []
+        return [{
+          id,
+          name: typeof entry.displayName === 'string' && entry.displayName.length > 0 ? entry.displayName : id,
+          baseUrl: entry.baseURL.replace(/\/+$/, ''),
+          ...(typeof entry.apiKeyEnv === 'string' && entry.apiKeyEnv.length > 0 ? { keyEnv: entry.apiKeyEnv } : {}),
+        }]
+      })
+    },
+
+    /**
+     * DSH's own speech synthesis (`ctx.textToSpeech`, DSH 0.3's read-aloud
+     * bundle). Read per use, because the bundle can be turned on or off.
+     * @returns {object|undefined} service.
+     */
+    textToSpeech() {
+      return typeof ctx.get === 'function' ? ctx.get('textToSpeech') : undefined
+    },
+
+    /**
      * Transcribe one complete recording through the host's speech Remote.
      *
      * The speech controller owns the intake rules: it accepts canonical base64

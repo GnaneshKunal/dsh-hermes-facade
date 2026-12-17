@@ -16,6 +16,7 @@ import { basename, join, sep } from 'node:path'
 
 import { approvalInfoOf, ASK_PRESET, AUTO_PRESET, FULL_ACCESS_PRESET, presetForMode, readPreset } from './approvals.mjs'
 import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
+import { SpeechError, VOICE_COMMAND } from './speech.mjs'
 import { FastUnavailable, OPENROUTER_PLUS_HINT } from './fast.mjs'
 
 /** Hermes's /fast words, mapped to what the facade does with each. */
@@ -221,7 +222,10 @@ function projectOf(workspace) {
  * @param {object} [options.logger] logger.
  * @returns {{dispatch: Function, unavailable: Set<string>}} methods.
  */
-export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, botsDir, host, foreign, bots, bumpRevision = () => {}, transcript, fast, logger = console }) {
+export function createMethods({ backend, hub, runner, requests, sessions, uploadsDir, botsDir, host, foreign, bots, bumpRevision = () => {}, transcript, fast, speech, logger = console }) {
+  /** Commands this listener runs itself, for the phone's slash panel. */
+  const hostCommands = [HOST_GOAL_COMMAND, ...(speech === undefined ? [] : [VOICE_COMMAND])]
+
   const unavailable = new Set()
   /** Bot profiles; a gateway built without a bot store has only the main profile. */
   const profiles = bots === undefined ? undefined : createProfileMethods({ bots, sessions, host, listSessions: rawRows })
@@ -539,6 +543,15 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
    * @returns {Promise<{type: string, output: string}>} the exec reply.
    */
   async function runCommand(sessionId, name, argument) {
+    // The voice is the facade's own setting; DSH has no such command.
+    if (name === VOICE_COMMAND.name && speech !== undefined) {
+      try {
+        return { type: 'exec', output: await speech.command(argument) }
+      } catch (error) {
+        if (error instanceof SpeechError) throw rpcError(-32000, error.message)
+        throw error
+      }
+    }
     if (typeof host?.executeCommand !== 'function') {
       // A host without the command service refuses every dispatch instead of
       // pretending one ran; the phone shows this message.
@@ -1126,7 +1139,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (!text.startsWith('/') || /\s/.test(text)) return { items: [], replace_from: 1 }
         const typed = text.slice(1).toLowerCase()
         const reply = await backend.call('GET', '/api/commands')
-        const catalog = commandsOf(reply.json ?? {}, [HOST_GOAL_COMMAND])
+        const catalog = commandsOf(reply.json ?? {}, hostCommands)
         const items = []
         for (const pair of Array.isArray(catalog?.pairs) ? catalog.pairs : []) {
           const name = String(pair?.[0] ?? '').replace(/^\/+/, '')
@@ -1193,7 +1206,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         // The facade's catalogue is empty (DSH's registry has no webui shape),
         // so the listener adds the host command it executes itself: the phone's
         // slash panel needs /goal listed, with its argument hint.
-        return commandsOf(reply.json ?? {}, [HOST_GOAL_COMMAND])
+        return commandsOf(reply.json ?? {}, hostCommands)
       }
       case 'command.dispatch': {
         // Hermex drives its /goal controls (and skill dispatch) through this

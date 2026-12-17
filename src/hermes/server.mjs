@@ -18,7 +18,7 @@ import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, join, resolve, sep } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
-import { DEFAULT_INTERACTION_TIMEOUT_MS } from '../config.mjs'
+import { DEFAULT_INTERACTION_TIMEOUT_MS, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE } from '../config.mjs'
 import { convertToWav, NO_CONVERTER_CODE, WAV_MIME_TYPES } from './audio.mjs'
 import { createBackend } from './backend.mjs'
 import { createFileRoutes } from './files.mjs'
@@ -31,6 +31,7 @@ import {
 import { createEventHub, publishSessionsChanged } from './events.mjs'
 import { createChangeBroadcaster } from './changes.mjs'
 import { createMethods } from './methods.mjs'
+import { createSpeech, MAX_SPEECH_CHARS, serveSpeechSocket, SpeechError } from './speech.mjs'
 import { catalogOf } from './plugin-catalog.mjs'
 import { createFastMode } from './fast.mjs'
 import { decodeUpload, sanitizeUploadName } from './uploads.mjs'
@@ -245,6 +246,8 @@ async function readJson(req, maxBytes = MAX_BODY_BYTES) {
  *   composition without a host, where those routes refuse honestly.
  * @param {Function} [options.convertAudio] audio transcoder behind dictation;
  *   injectable so tests never need afconvert or ffmpeg on the machine.
+ * @param {object} [options.speech] speech service behind spoken replies;
+ *   injectable so tests never call OpenRouter.
  * @param {number} [options.replayRetain] events kept per session while no turn
  *   is in flight; the hub's own default when omitted. Tests shrink it so a
  *   reattach that outgrows the ring is exercisable without streaming thousands
@@ -253,7 +256,7 @@ async function readJson(req, maxBytes = MAX_BODY_BYTES) {
  * @param {object} [options.logger] logger.
  * @returns {object} gateway.
  */
-export function createGatewayServer({ config, facadeUrl, facadeAuth, host, convertAudio = convertToWav, memoryHome: memoryHomeOverride, uploadsDir, botsDir, logger = console, replayRetain, turnRetain }) {
+export function createGatewayServer({ config, facadeUrl, facadeAuth, host, convertAudio = convertToWav, speech: speechOverride, memoryHome: memoryHomeOverride, uploadsDir, botsDir, logger = console, replayRetain, turnRetain }) {
   /** Absolute uploads root shared by image-upload and file.attach. */
   const uploads = uploadsDir ?? join(homedir(), '.hermes-uploads')
   /** Root of the bots' own working folders, one per bot. */
@@ -581,8 +584,18 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       logger,
     })
     : undefined
+  const speech = speechOverride ?? createSpeech({
+    dir: config.dir,
+    model: config.speechModel ?? DEFAULT_SPEECH_MODEL,
+    voice: config.speechVoice ?? DEFAULT_SPEECH_VOICE,
+    provider: config.speechProvider,
+    listProviders: async () => (await host?.speechProviders?.()) ?? [],
+    resolveKey: async ref => host?.credential?.(ref),
+    hostSpeech: () => host?.textToSpeech?.(),
+    logger,
+  })
   const methods = createMethods({
-    backend, hub, runner, requests, sessions, uploadsDir: uploads, botsDir: botFolders, host, foreign, bots, bumpRevision, logger, fast,
+    backend, hub, runner, requests, sessions, uploadsDir: uploads, botsDir: botFolders, host, foreign, bots, bumpRevision, logger, fast, speech,
     transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
   })
   // Hermex tells an @mentioned agent to use message_agent, a Hermes host tool;
@@ -1384,6 +1397,39 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       }
       return
     }
+    // Spoken replies, one clip at a time: text in, a WAV data URL out. Redde's
+    // "Say a test sentence" asks here and shows `provider`; its replies come
+    // over /api/audio/speak-stream instead (see onUpgrade).
+    if (method === 'POST' && path === '/api/audio/speak') {
+      const profile = url.searchParams.get('profile')
+      if (profile !== null && profile.length > 0 && profile !== PROFILE_NAME && bots.get(profile) === undefined) {
+        sendJson(res, 404, { detail: 'Profile not found' })
+        return
+      }
+      const body = await readJson(req)
+      const text = typeof body.text === 'string' ? body.text.trim() : ''
+      if (text.length === 0 || text.length > MAX_SPEECH_CHARS) {
+        sendJson(res, 400, { detail: text.length === 0 ? 'Text is required' : 'Text is too long to speak' })
+        return
+      }
+      const gone = new AbortController()
+      res.on('close', () => gone.abort())
+      try {
+        const { wav, provider } = await speech.speak(text, { signal: gone.signal })
+        sendJson(res, 200, {
+          ok: true,
+          data_url: 'data:audio/wav;base64,' + wav.toString('base64'),
+          mime_type: 'audio/wav',
+          provider,
+        })
+      } catch (error) {
+        if (gone.signal.aborted) return
+        if (error instanceof SpeechError) { sendJson(res, error.statusCode, { detail: error.message }); return }
+        logger.warn?.('hermes-gateway: speech failed: ' + String(error?.stack ?? error))
+        sendJson(res, 502, { detail: 'The speech service could not be reached' })
+      }
+      return
+    }
     // The Memory screen's managed file routes. Only the two paths its Profile
     // row turns into are served: MEMORY.md is the global AGENTS.md, USER.md is
     // absent. Nothing here opens the requested path, so no other file is reachable.
@@ -1896,6 +1942,13 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       rejectStatus: 401,
     })
     if (connection === undefined) return
+    // The speech socket carries one reply's audio, never JSON-RPC.
+    if (String(req.url).split('?')[0] === '/api/audio/speak-stream') {
+      connections.add(connection)
+      connection.on('close', () => connections.delete(connection))
+      serveSpeechSocket(connection, speech, logger)
+      return
+    }
     connections.add(connection)
     hub.attach(connection)
     connection.on('close', () => {
@@ -1997,6 +2050,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     installId,
     replayEpoch,
     hub,
+    speech,
     runner,
     methods,
     requests,

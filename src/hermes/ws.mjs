@@ -139,6 +139,15 @@ export class WebSocketConnection {
   }
 
   /**
+   * Send a binary frame.
+   * @param {Buffer} bytes payload.
+   * @returns {boolean} whether it was written.
+   */
+  sendBinary(bytes) {
+    return this.#writeFrame(OP_BINARY, bytes)
+  }
+
+  /**
    * Send a ping frame.
    * @param {string} [payload] payload.
    * @returns {void}

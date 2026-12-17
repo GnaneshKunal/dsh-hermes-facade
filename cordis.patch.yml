@@ -13,7 +13,7 @@
 
 - insert:
     - id: hermes-facade
-      name: '@gnanesh/dsh-hermes-facade'
+      name: 'dsh-hermes-facade'
       config:
         enabled: true
         port: 9120
@@ -32,6 +32,12 @@
         # with dsh-openrouter-plus, Fast picks the fastest endpoint at standard
         # price; `fastest` lets a priority (premium) endpoint win
         # fastPreset: fastest
+        # the DSH provider, model and voice that read replies aloud when Redde's
+        # voice is Hermes; the provider's own key is used. Settings -> Hermes
+        # Facade, or `/voice` in a chat, changes them.
+        # speechProvider: openrouter
+        # speechModel: qwen/qwen-audio-3.1-tts-flash
+        # speechVoice: Emily_v3.1
         # Hermes-protocol listener (Hermex 2.x "Hermes" server kind): REST +
         # JSON-RPC over a WebSocket, on its own port. It translates to the webui
         # facade above over loopback. Serve it tailnet-only with:
