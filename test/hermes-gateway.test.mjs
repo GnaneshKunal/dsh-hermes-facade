@@ -3704,8 +3704,12 @@ test('commands.catalog advertises the host goal command', async () => {
         '/goal',
         'Set or view the goal for a long-running task',
         '[<objective>|clear|edit <objective>|pause|resume]',
+      ], [
+        '/voice',
+        'Show or change the voice that reads replies',
+        '[<voice>|voices [filter]|models [filter]|model <id> [voice]|reset]',
       ]])
-      assert.deepEqual(reply.result.canon, { '/goal': '/goal' })
+      assert.deepEqual(reply.result.canon, { '/goal': '/goal', '/voice': '/voice' })
       assert.deepEqual(reply.result.skills, [])
     } finally {
       socket.ws.close()

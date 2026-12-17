@@ -231,6 +231,7 @@ function build(existingWorkspaces = {}, options = {}) {
     connection: { createPeer: () => ({ principal: 'owner' }) },
     on: () => () => {},
     logger: { info() {}, warn() {} },
+    ...(options.services === undefined ? {} : { get: name => options.services[name] }),
   }
   return { host: createDshHost({ ctx, logger: { info() {}, warn() {} } }), calls }
 }
@@ -1575,4 +1576,16 @@ test('setSessionPermission runs /permission and confirms the result', async () =
   await assert.rejects(build().host.setSessionPermission('s1', 'auto'), /could not be confirmed/)
   await assert.rejects(build({}, { command: 'error' }).host.setSessionPermission('s1', 'auto'), /already active/)
   await assert.rejects(build({}, { command: 'unknown' }).host.setSessionPermission('s1', 'auto'), /no \/permission command/)
+})
+
+test('credential reads the DSH credential store, and the environment only without one', async () => {
+  const { host } = build()
+  process.env.FACADE_TEST_REF = 'from-env'
+  try {
+    assert.equal(await host.credential('FACADE_TEST_REF'), 'from-env')
+    const stored = value => build({}, { services: { credentials: { resolve: async () => value } } }).host
+    assert.equal(await stored({ value: 'kept', source: 'file' }).credential('FACADE_TEST_REF'), 'kept')
+    // DSH saying "not set" is the answer, not a reason to look elsewhere.
+    assert.equal(await stored(undefined).credential('FACADE_TEST_REF'), undefined)
+  } finally { delete process.env.FACADE_TEST_REF }
 })

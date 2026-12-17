@@ -2057,6 +2057,18 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
     },
 
     /**
+     * Read one secret by its credential reference, the way DSH's own model
+     * providers do. The environment answers only where no provider is mounted.
+     * @param {string} ref environment-variable-shaped name.
+     * @returns {Promise<string|undefined>} value.
+     */
+    async credential(ref) {
+      const credentials = typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
+      if (credentials === undefined) return process.env[ref]
+      return (await credentials.resolve(ref))?.value
+    },
+
+    /**
      * Transcribe one complete recording through the host's speech Remote.
      *
      * The speech controller owns the intake rules: it accepts canonical base64

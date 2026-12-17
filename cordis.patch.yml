@@ -32,6 +32,12 @@
         # with dsh-openrouter-plus, Fast picks the fastest endpoint at standard
         # price; `fastest` lets a priority (premium) endpoint win
         # fastPreset: fastest
+        # the OpenRouter model and voice that read replies aloud when Redde's
+        # voice is Hermes, and the DSH credential with the key. `/voice` in a
+        # chat changes the first two without a restart.
+        # speechModel: qwen/qwen-audio-3.1-tts-flash
+        # speechVoice: Emily_v3.1
+        # speechKeyEnv: OPENROUTER_API_KEY
         # Hermes-protocol listener (Hermex 2.x "Hermes" server kind): REST +
         # JSON-RPC over a WebSocket, on its own port. It translates to the webui
         # facade above over loopback. Serve it tailnet-only with:

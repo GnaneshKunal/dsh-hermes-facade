@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+import { resolveConfig } from '../src/config.mjs'
+import { createSpeech, cutSentences, wavOf } from '../src/hermes/speech.mjs'
+import { createGatewayServer } from '../src/hermes/server.mjs'
+import { createFacadeServer } from '../src/server.mjs'
+import { createMockHost } from '../scripts/standalone.mjs'
+
+const QWEN = 'qwen/qwen-audio-3.1-tts-flash'
+const GEMINI = 'google/gemini-3.8-flash-lite-tts'
+const BLOCKED = 'acme/blocked-tts'
+const quiet = { info() {}, warn() {} }
+
+/** A row of OpenRouter's speech catalogue. */
+const row = (id, values) => ({
+  id, name: id, output_modalities: [{ type: 'speech', supported_parameters: values === undefined ? {} : { voice: { type: 'enum', values } } }],
+})
+
+/**
+ * A fake OpenRouter.
+ * @returns {{fetch: Function, spoken: object[]}} client and the requests it took.
+ */
+function fakeOpenRouter() {
+  const spoken = []
+  return {
+    spoken,
+    async fetch(url, init = {}) {
+      if (url.endsWith('/models')) {
+        return Response.json({ data: [
+          row(QWEN, ['longke_v3.1', 'Emily_v3.1', 'Ava_v3.1', 'flash-ava_fa']),
+          row(GEMINI, ['Zephyr', 'Kore']),
+          row('qwen/qwen-audio-3.1-tts-next'),
+          row(BLOCKED, ['x']),
+        ] })
+      }
+      const body = JSON.parse(init.body)
+      spoken.push({ ...body, authorization: init.headers.authorization })
+      if (body.input.includes('hang')) {
+        return new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)))
+      }
+      if (body.model === BLOCKED) {
+        return Response.json({ error: { message: 'long', metadata: { ineligibility_reasons: [{ reason: 'zdr-violation-by-guardrail' }] } } }, { status: 404 })
+      }
+      return new Response(Buffer.from([1, 0, 2, 0]), { headers: { 'content-type': 'audio/pcm;rate=22050;channels=1' } })
+    },
+  }
+}
+
+/** Build a service over a fake OpenRouter. */
+function service(options = {}) {
+  const router = fakeOpenRouter()
+  const dir = options.dir ?? mkdtempSync(join(tmpdir(), 'speech-'))
+  const speech = createSpeech({
+    dir, model: QWEN, voice: 'Emily_v3.1', keyEnv: 'OPENROUTER_API_KEY',
+    resolveKey: async () => 'test-key', fetch: router.fetch, logger: quiet, ...options,
+  })
+  return { speech, dir, spoken: router.spoken }
+}
+
+/** Boot the gateway with a fake OpenRouter and sign in. */
+async function boot(options) {
+  const { speech, dir, spoken } = service(options)
+  const config = { ...resolveConfig({ dir }), port: 0, gatewayPort: 0, internalToken: 'test-internal-token-0123456789abcdef' }
+  const host = createMockHost()
+  const facade = createFacadeServer({ config, host, logger: quiet })
+  const { port } = await facade.listen()
+  const gateway = createGatewayServer({
+    config, facadeUrl: 'http://127.0.0.1:' + port, facadeAuth: facade.auth, host, speech, logger: quiet,
+    memoryHome: dir, uploadsDir: dir + '-uploads', botsDir: dir + '-bots',
+  })
+  const base = 'http://127.0.0.1:' + (await gateway.listen()).port
+  const post = (path, body, cookie) => fetch(base + path, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body),
+  })
+  const login = await post('/auth/password-login', { provider: 'basic', username: 'dsh', password: facade.auth.generatedPassword })
+  const cookie = login.headers.getSetCookie().map(value => value.split(';')[0]).join('; ')
+  /** Open a socket and gather what it says until it closes. */
+  const socket = async path => {
+    const { ticket } = await (await post('/api/auth/ws-ticket', {}, cookie)).json()
+    const ws = new WebSocket(base.replace('http', 'ws') + path + '?profile=default&ticket=' + ticket)
+    ws.binaryType = 'arraybuffer'
+    const heard = []
+    ws.addEventListener('message', event => heard.push(typeof event.data === 'string' ? JSON.parse(event.data) : Buffer.from(event.data)))
+    const closed = new Promise(resolve => ws.addEventListener('close', event => resolve(event.code)))
+    await new Promise((resolve, reject) => { ws.addEventListener('open', resolve); ws.addEventListener('error', reject) })
+    return { ws, heard, closed }
+  }
+  return { spoken, post: (path, body) => post(path, body, cookie), anonymous: post, socket, close: async () => { await gateway.close(); await facade.close() } }
+}
+
+test('a WAV header describes its samples', () => {
+  const wav = wavOf(Buffer.alloc(100), 22050, 1)
+  assert.equal(wav.length, 144)
+  assert.equal(wav.toString('latin1', 0, 4) + wav.toString('latin1', 8, 16) + wav.toString('latin1', 36, 40), 'RIFFWAVEfmt data')
+  assert.equal(wav.readUInt32LE(24), 22050)
+  assert.equal(wav.readUInt32LE(28), 44100)
+  assert.equal(wav.readUInt32LE(40), 100)
+})
+
+test('only finished sentences are cut', () => {
+  assert.deepEqual(cutSentences('Done. It is 3.5 now! And th'), { sentences: ['Done.', 'It is 3.5 now!'], rest: 'And th' })
+  assert.deepEqual(cutSentences('好的。接着'), { sentences: ['好的。'], rest: '接着' })
+  assert.deepEqual(cutSentences('Wait.'), { sentences: [], rest: 'Wait.' })
+})
+
+test('config takes the model, voice and key name', () => {
+  const plain = resolveConfig({})
+  assert.deepEqual([plain.speechModel, plain.speechVoice, plain.speechKeyEnv], [QWEN, 'Emily_v3.1', 'OPENROUTER_API_KEY'])
+  // Another model must not inherit a voice it does not have.
+  assert.equal(resolveConfig({ speechModel: GEMINI }).speechVoice, '')
+  assert.equal(resolveConfig({ speechKeyEnv: 'not a name' }).speechKeyEnv, 'OPENROUTER_API_KEY')
+})
+
+test('/voice changes the voice, keeps it, and refuses one that does not speak', async () => {
+  const { speech, dir, spoken } = service()
+  assert.match(await speech.command(''), /qwen-audio-3\.1-tts-flash \(Emily_v3\.1\)/)
+  assert.match(await speech.command('voices'), /`Emily_v3\.1` ← now/)
+  assert.match(await speech.command('models gemini'), /^Speech models:\n\n- `google\/gemini-3\.8-flash-lite-tts`$/)
+  await speech.command('ava')
+  assert.deepEqual(speech.current, { model: QWEN, voice: 'Ava_v3.1' })
+  await speech.command('model gemini Kore')
+  assert.deepEqual(spoken.at(-1), { model: GEMINI, voice: 'Kore', input: 'Hello.', response_format: 'pcm', authorization: 'Bearer test-key' })
+  // A restart reads the same choice.
+  assert.deepEqual(service({ dir }).speech.current, { model: GEMINI, voice: 'Kore' })
+  await assert.rejects(speech.command('model blocked'), /guardrails do not allow acme\/blocked-tts.*Still using google/)
+  await assert.rejects(speech.command('model qwen'), /Several models match/)
+  await assert.rejects(speech.command('nobody'), /No voice named nobody/)
+  assert.deepEqual(speech.current, { model: GEMINI, voice: 'Kore' })
+  // A model without voices is asked for none.
+  await speech.command('model tts-next')
+  assert.equal('voice' in spoken.at(-1), false)
+  await speech.command('reset')
+  assert.deepEqual(speech.current, { model: QWEN, voice: 'Emily_v3.1' })
+})
+
+test('a missing key and a silent provider are named', async () => {
+  await assert.rejects(service({ resolveKey: async () => undefined }).speech.speak('hi'), /set OPENROUTER_API_KEY/)
+  // A referenced timer keeps the loop alive: the stall timer is the only other one.
+  await assert.rejects(service({ stallMs: 30 }).speech.speak('hang'), error => error.statusCode === 504)
+})
+
+test('POST /api/audio/speak answers a WAV data URL and names the voice', async () => {
+  const app = await boot()
+  try {
+    assert.equal((await app.anonymous('/api/audio/speak', { text: 'hi' })).status, 401)
+    assert.equal((await app.post('/api/audio/speak', { text: ' ' })).status, 400)
+    assert.equal((await app.post('/api/audio/speak?profile=ghost', { text: 'hi' })).status, 404)
+    const reply = await (await app.post('/api/audio/speak?profile=default', { text: 'Hi there.' })).json()
+    assert.equal(reply.ok, true)
+    assert.equal(reply.mime_type, 'audio/wav')
+    assert.equal(reply.provider, QWEN + ' (Emily_v3.1)')
+    const wav = Buffer.from(reply.data_url.split('base64,')[1], 'base64')
+    assert.equal(wav.readUInt32LE(24), 22050)
+    assert.deepEqual([...wav.subarray(44)], [1, 0, 2, 0])
+  } finally { await app.close() }
+})
+
+test('speak-stream sends start, PCM and end, and no chat frames', async () => {
+  const app = await boot()
+  try {
+    const { ws, heard, closed } = await app.socket('/api/audio/speak-stream')
+    ws.send(JSON.stringify({ text: 'One. Two.', done: true }))
+    assert.equal(await closed, 1000)
+    assert.deepEqual(heard, [{ type: 'start', sample_rate: 22050, channels: 1 }, Buffer.from([1, 0, 2, 0]), { type: 'end' }])
+    assert.deepEqual(app.spoken.map(entry => entry.input), ['One. Two.'])
+  } finally { await app.close() }
+})
+
+test('speak-stream speaks sentences as the text arrives', async () => {
+  const app = await boot()
+  try {
+    const { ws, heard, closed } = await app.socket('/api/audio/speak-stream')
+    ws.send(JSON.stringify({ text: 'One. Tw' }))
+    ws.send(JSON.stringify({ text: 'o.' }))
+    ws.send(JSON.stringify({ done: true }))
+    await closed
+    assert.deepEqual(app.spoken.map(entry => entry.input), ['One.', 'Two.'])
+    assert.equal(heard.filter(frame => frame.type === 'start').length, 1)
+    assert.deepEqual(heard.at(-1), { type: 'end' })
+  } finally { await app.close() }
+})
+
+test('speak-stream closes on a failure, so the phone uses its own voice at once', async () => {
+  const app = await boot({ model: BLOCKED, voice: 'x' })
+  try {
+    const { ws, heard, closed } = await app.socket('/api/audio/speak-stream')
+    ws.send(JSON.stringify({ text: 'Hi.', done: true }))
+    assert.equal(await closed, 1011)
+    assert.deepEqual(heard, [])
+    const reply = await app.post('/api/audio/speak', { text: 'hi' })
+    assert.equal(reply.status, 400)
+    assert.match((await reply.json()).detail, /guardrails/)
+  } finally { await app.close() }
+})
+
+test('the slash panel lists /voice and slash.exec runs it', async () => {
+  const app = await boot()
+  try {
+    const { ws, heard, closed } = await app.socket('/api/ws')
+    const call = async (id, method, params) => {
+      ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }))
+      for (let tries = 0; tries < 200; tries += 1) {
+        const frame = heard.find(entry => entry.id === id)
+        if (frame !== undefined) return frame
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      throw new Error('no answer to ' + method)
+    }
+    const catalog = await call('1', 'commands.catalog', {})
+    assert.ok(catalog.result.pairs.some(pair => pair[0] === '/voice'))
+    const changed = await call('2', 'slash.exec', { session_id: 'any', command: 'voice ava' })
+    assert.deepEqual(changed.result, { type: 'exec', output: 'Replies are now read by ' + QWEN + ' (Ava_v3.1).' })
+    const refused = await call('3', 'slash.exec', { session_id: 'any', command: 'voice nobody' })
+    assert.match(refused.error.message, /No voice named nobody/)
+    ws.close()
+    await closed
+  } finally { await app.close() }
+})

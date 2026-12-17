@@ -21,6 +21,10 @@ export const DEFAULT_GATEWAY_PORT = 9121
 /** How long an unanswered approval or question waits before the GUI gets it. */
 export const DEFAULT_INTERACTION_TIMEOUT_MS = 10 * 60 * 1000
 
+/** The OpenRouter model that reads replies aloud, and its voice. */
+export const DEFAULT_SPEECH_MODEL = 'qwen/qwen-audio-3.1-tts-flash'
+export const DEFAULT_SPEECH_VOICE = 'Emily_v3.1'
+
 /** The longest delay a Node timer holds; anything above it fires at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1
 
@@ -120,6 +124,20 @@ export function resolveConfig(raw = {}) {
     // throughput without the priority premium, `fastest` lets a premium
     // endpoint win. Anything else reads as the first.
     fastPreset: raw.fastPreset === 'fastest' ? 'fastest' : 'fastest-standard',
+    // Spoken replies (Redde's Hermes voice): an OpenRouter speech model, one of
+    // its voices, and the DSH credential holding the key. `/voice` in a chat
+    // overrides the first two. An empty voice suits a model that takes none.
+    speechModel: typeof raw.speechModel === 'string' && raw.speechModel.length > 0
+      ? raw.speechModel
+      : DEFAULT_SPEECH_MODEL,
+    speechVoice: typeof raw.speechVoice === 'string'
+      ? raw.speechVoice
+      : (typeof raw.speechModel === 'string' && raw.speechModel.length > 0 && raw.speechModel !== DEFAULT_SPEECH_MODEL
+        ? ''
+        : DEFAULT_SPEECH_VOICE),
+    speechKeyEnv: typeof raw.speechKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.speechKeyEnv)
+      ? raw.speechKeyEnv
+      : 'OPENROUTER_API_KEY',
     lanHost,
   }
 }

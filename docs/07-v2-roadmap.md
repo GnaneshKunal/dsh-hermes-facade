@@ -83,7 +83,7 @@ Effort: **S** = one route/method over an existing facade primitive; **M** = new 
 | 13 | `/btw`, `/background` | side questions and background runs | `prompt.btw`, `prompt.background` | no DSH primitive | L | later |
 | 14 | Delegated work | follow a subagent | `subagent.list/tail/interrupt` | DSH subagent sessions exist, their events do not | L | later |
 | 15 | Bots | create/configure a bot (a Profile) | `profiles.create/configure/set_asset`, bot chat `session.list {include_hidden,title}` | `agentPresets/*` read-only; create needs a facade store + soul injection | L | later |
-| 16 | Dictation | host STT | `POST /api/audio/transcribe` | `speech/transcribe`; m4a converted to canonical WAV with afconvert/ffmpeg | M | done (STT; TTS still absent) |
+| 16 | Dictation | host STT | `POST /api/audio/transcribe` | `speech/transcribe`; m4a converted to canonical WAV with afconvert/ffmpeg | M | done (TTS came later, over OpenRouter) |
 
 The durable "why this is missing" catalogue, including the upstream primitive
 needed for each item, is [08-upstream-gaps.md](08-upstream-gaps.md).
@@ -91,7 +91,7 @@ needed for each item, is [08-upstream-gaps.md](08-upstream-gaps.md).
 **Non-goals (deliberately not planned):** Kanban (no store or workers in DSH; the client already shows a clean
 "unavailable" on its config 404), push/Live Activity (`hermex-push` is an external relay + APNs), the bot screen
 (`display.*`/`hermex-screen`), Move-to-Hermes import (DSH cannot inject a transcript — keep the honest 400),
-spoken replies (no TTS primitive), provider quota, dashboard themes, `config/defaults|schema`, `model/info`, and
+provider quota, dashboard themes, `config/defaults|schema`, `model/info`, and
 session stats/prune (the 2.0.1 client never calls them).
 
 ---
