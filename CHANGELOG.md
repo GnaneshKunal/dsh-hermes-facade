@@ -5,6 +5,8 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-17
+
 ### Security
 
 - **Nothing in the state directory signs anyone in.** A bot asked to reach another
@@ -19,29 +21,6 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   print, so a new password was made and lost with nothing to sign in with. It is now
   written to stderr. `npm run set-password` stores a new one (random and printed once,
   or read from stdin), and the facade uses it from the next sign-in without a restart.
-
-### Fixed
-
-- **Redde's Agent's Screen no longer asks for Hermes 0.22 (Hermes listener).** It asks
-  `display.status`, and the facade answered -32601, which Redde reads as an older Hermes.
-  DSH has no bot desktop to watch, so `display.status` now answers that there is no
-  screen on this host (`supported: false`, not running, the agent holds the lease).
-  The other `display.*` methods still answer -32601.
-- **The Hermes mobile app connects (Hermes listener).** Nous Research's own app requires
-  fields Hermex and Redde treat as optional, and failed on each reply that left one out.
-  It dropped the socket at once ("Hermes did not answer in time"), then could not read the
-  bots ("Agents unavailable") or a chat's history. The facade now answers as Hermes does:
-  - `client.capabilities` lists `server_requests` (`approval`, `clarify`) with Hermes's flags;
-  - `profiles.list` rows carry `path` (a bot's folder) and the rest of a profile row;
-    `GET /api/profiles` returns rows instead of names;
-  - transcript rows carry every field Hermes sends, null when DSH has no value; session
-    rows add Hermes's nullable fields (counts DSH does not report stay out rather than
-    read as 0); a newest page says `has_more`, and names the profile it was asked for;
-  - `session.control.read` adds `revision` and `updated_at`;
-  - `delegation.status`, `process.list`, `rollback.list` and `gateway.capabilities` answer
-    empty instead of "method not found".
-- **`GET /api/sessions?profile=` lists that profile's chats.** It ignored the parameter, so a
-  bot's list showed the main profile's chats.
 
 ### Added
 
@@ -81,6 +60,29 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Fixed
 
+- **The plugin starts when installed from npm.** 0.4.0's patch mounted it as
+  `@gnanesh/dsh-hermes-facade`, but the package is `dsh-hermes-facade`, so DSH failed to
+  import it and neither listener opened. The row now uses the package name.
+- **Redde's Agent's Screen no longer asks for Hermes 0.22 (Hermes listener).** It asks
+  `display.status`, and the facade answered -32601, which Redde reads as an older Hermes.
+  DSH has no bot desktop to watch, so `display.status` now answers that there is no
+  screen on this host (`supported: false`, not running, the agent holds the lease).
+  The other `display.*` methods still answer -32601.
+- **The Hermes mobile app connects (Hermes listener).** Nous Research's own app requires
+  fields Hermex and Redde treat as optional, and failed on each reply that left one out.
+  It dropped the socket at once ("Hermes did not answer in time"), then could not read the
+  bots ("Agents unavailable") or a chat's history. The facade now answers as Hermes does:
+  - `client.capabilities` lists `server_requests` (`approval`, `clarify`) with Hermes's flags;
+  - `profiles.list` rows carry `path` (a bot's folder) and the rest of a profile row;
+    `GET /api/profiles` returns rows instead of names;
+  - transcript rows carry every field Hermes sends, null when DSH has no value; session
+    rows add Hermes's nullable fields (counts DSH does not report stay out rather than
+    read as 0); a newest page says `has_more`, and names the profile it was asked for;
+  - `session.control.read` adds `revision` and `updated_at`;
+  - `delegation.status`, `process.list`, `rollback.list` and `gateway.capabilities` answer
+    empty instead of "method not found".
+- **`GET /api/sessions?profile=` lists that profile's chats.** It ignored the parameter, so a
+  bot's list showed the main profile's chats.
 - **A bot's chat starts in the bot's own folder (Hermes listener).** Redde and Hermex
   name no folder when they open a bot, so its chat used to start in DSH's last
   workspace, which is whatever repository was open last. Such a chat now starts in
