@@ -3707,7 +3707,7 @@ test('commands.catalog advertises the host goal command', async () => {
       ], [
         '/voice',
         'Show or change the voice that reads replies',
-        '[<voice>|voices [filter]|models [filter]|model <id> [voice]|reset]',
+        '[<voice>|voices [filter]|models [filter]|model <id> [voice]|provider [<id>]|reset]',
       ]])
       assert.deepEqual(reply.result.canon, { '/goal': '/goal', '/voice': '/voice' })
       assert.deepEqual(reply.result.skills, [])

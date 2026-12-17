@@ -12,7 +12,7 @@ import { SpeechError } from './hermes/speech.mjs'
 /** Where the page finds the API. */
 export const SETTINGS_PREFIX = '/__hermes-facade'
 
-/** Largest request body; a choice is two short names. */
+/** Largest request body; a choice is three short names. */
 const MAX_BODY = 4096
 
 /** What "Play" says: a reply like the ones the voice will read. */
@@ -36,7 +36,7 @@ export function createSettingsHandler({ speech, logger = console }) {
     if (peer === undefined) { reply(401, { error: 'Sign in to DeepSeek Harness first.' }); return }
     const route = req.method + ' ' + String(req.url).split('?')[0].slice(SETTINGS_PREFIX.length)
     try {
-      if (route === 'GET /voice') { reply(200, await speech.describe()); return }
+      if (route === 'GET /voice') { reply(200, await speech.describe(new URL(req.url, 'http://dsh').searchParams.get('provider') ?? undefined)); return }
       if (route === 'POST /voice/reset') {
         const message = await speech.change(speech.configured)
         reply(200, { message, current: speech.current })

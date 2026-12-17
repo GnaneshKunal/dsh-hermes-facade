@@ -31,6 +31,7 @@ function fakeOpenRouter() {
   return {
     spoken,
     async fetch(url, init = {}) {
+      if (url === 'http://local.test/v1/audio/speech/models') return new Response('no', { status: 404 })
       if (url.endsWith('/models')) {
         return Response.json({ data: [
           row(QWEN, ['longke_v3.1', 'Emily_v3.1', 'Ava_v3.1', 'flash-ava_fa']),
@@ -40,7 +41,7 @@ function fakeOpenRouter() {
         ] })
       }
       const body = JSON.parse(init.body)
-      spoken.push({ ...body, authorization: init.headers.authorization })
+      spoken.push({ url, ...body, authorization: init.headers.authorization })
       if (body.input.includes('hang')) {
         return new Promise((resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)))
       }
@@ -57,8 +58,7 @@ function service(options = {}) {
   const router = fakeOpenRouter()
   const dir = options.dir ?? mkdtempSync(join(tmpdir(), 'speech-'))
   const speech = createSpeech({
-    dir, model: QWEN, voice: 'Emily_v3.1', keyEnv: 'OPENROUTER_API_KEY',
-    resolveKey: async () => 'test-key', fetch: router.fetch, logger: quiet, ...options,
+    dir, model: QWEN, voice: 'Emily_v3.1', resolveKey: async () => 'test-key', fetch: router.fetch, logger: quiet, ...options,
   })
   return { speech, dir, spoken: router.spoken }
 }
@@ -111,10 +111,9 @@ test('only finished sentences are cut', () => {
 
 test('config takes the model, voice and key name', () => {
   const plain = resolveConfig({})
-  assert.deepEqual([plain.speechModel, plain.speechVoice, plain.speechKeyEnv], [QWEN, 'Emily_v3.1', 'OPENROUTER_API_KEY'])
+  assert.deepEqual([plain.speechModel, plain.speechVoice, plain.speechProvider], [QWEN, 'Emily_v3.1', 'openrouter'])
   // Another model must not inherit a voice it does not have.
   assert.equal(resolveConfig({ speechModel: GEMINI }).speechVoice, '')
-  assert.equal(resolveConfig({ speechKeyEnv: 'not a name' }).speechKeyEnv, 'OPENROUTER_API_KEY')
 })
 
 test('/voice changes the voice, keeps it, and refuses one that does not speak', async () => {
@@ -123,24 +122,24 @@ test('/voice changes the voice, keeps it, and refuses one that does not speak', 
   assert.match(await speech.command('voices'), /`Emily_v3\.1` ← now/)
   assert.match(await speech.command('models gemini'), /^Speech models:\n\n- `google\/gemini-3\.8-flash-lite-tts`$/)
   await speech.command('ava')
-  assert.deepEqual(speech.current, { model: QWEN, voice: 'Ava_v3.1' })
+  assert.deepEqual(speech.current, { provider: 'openrouter', model: QWEN, voice: 'Ava_v3.1' })
   await speech.command('model gemini Kore')
-  assert.deepEqual(spoken.at(-1), { model: GEMINI, voice: 'Kore', input: 'Hello.', response_format: 'pcm', authorization: 'Bearer test-key' })
+  assert.deepEqual(spoken.at(-1), { url: 'https://openrouter.ai/api/v1/audio/speech', model: GEMINI, voice: 'Kore', input: 'Hello.', response_format: 'pcm', authorization: 'Bearer test-key' })
   // A restart reads the same choice.
-  assert.deepEqual(service({ dir }).speech.current, { model: GEMINI, voice: 'Kore' })
-  await assert.rejects(speech.command('model blocked'), /guardrails do not allow acme\/blocked-tts.*Still using google/)
+  assert.deepEqual(service({ dir }).speech.current, { provider: 'openrouter', model: GEMINI, voice: 'Kore' })
+  await assert.rejects(speech.command('model blocked'), /guardrails on .* do not allow acme\/blocked-tts.*Still using google/)
   await assert.rejects(speech.command('model qwen'), /Several models match/)
   await assert.rejects(speech.command('nobody'), /No voice named nobody/)
-  assert.deepEqual(speech.current, { model: GEMINI, voice: 'Kore' })
+  assert.deepEqual(speech.current, { provider: 'openrouter', model: GEMINI, voice: 'Kore' })
   // A model without voices is asked for none.
   await speech.command('model tts-next')
   assert.equal('voice' in spoken.at(-1), false)
   await speech.command('reset')
-  assert.deepEqual(speech.current, { model: QWEN, voice: 'Emily_v3.1' })
+  assert.deepEqual(speech.current, { provider: 'openrouter', model: QWEN, voice: 'Emily_v3.1' })
 })
 
 test('a missing key and a silent provider are named', async () => {
-  await assert.rejects(service({ resolveKey: async () => undefined }).speech.speak('hi'), /set OPENROUTER_API_KEY/)
+  await assert.rejects(service({ resolveKey: async () => undefined }).speech.speak('hi'), /OpenRouter has no API key: set OPENROUTER_API_KEY/)
   // A referenced timer keeps the loop alive: the stall timer is the only other one.
   await assert.rejects(service({ stallMs: 30 }).speech.speak('hang'), error => error.statusCode === 504)
 })
@@ -234,17 +233,43 @@ function fakeHostSpeech(phase = 'ready') {
 
 test('DSH\'s own voice is offered and speaks without OpenRouter', async () => {
   const { speech, spoken } = service({ hostSpeech: () => fakeHostSpeech() })
-  assert.equal((await speech.describe()).models[0].id, 'dsh/deepseek-tts')
-  await speech.command('model dsh/deepseek-tts tide')
+  assert.deepEqual((await speech.describe()).providers.map(entry => entry.id), ['openrouter', 'dsh'])
+  await speech.command('provider dsh deepseek-tts tide')
   const { wav, provider } = await speech.speak('Hi.')
   assert.equal(wav.readUInt32LE(24), 16000)
-  assert.equal(provider, 'dsh/deepseek-tts (tide)')
+  assert.equal(provider, 'deepseek-tts (tide) on DSH')
   assert.equal(spoken.length, 0)
-  // It is still offered when OpenRouter's list cannot be read.
-  const offline = service({ hostSpeech: () => fakeHostSpeech(), fetch: async () => { throw new Error('offline') } })
-  assert.equal((await offline.speech.describe()).models.length, 1)
-  await assert.rejects(service({ model: 'dsh/deepseek-tts', voice: 'tide' }).speech.speak('Hi.'), /read-aloud plugin/)
-  await assert.rejects(service({ model: 'dsh/deepseek-tts', voice: 'tide', hostSpeech: () => fakeHostSpeech('unavailable') }).speech.speak('Hi.'), /sign-in/)
+  const set = { provider: 'dsh', model: 'deepseek-tts', voice: 'tide' }
+  await assert.rejects(service(set).speech.speak('Hi.'), /read-aloud plugin/)
+  await assert.rejects(service({ ...set, hostSpeech: () => fakeHostSpeech('unavailable') }).speech.speak('Hi.'), /sign-in/)
+})
+
+test('a DSH provider is asked at its own address with its own key', async () => {
+  const { speech, dir, spoken } = service({
+    resolveKey: async ref => ({ OPENROUTER_API_KEY: 'one', OTHER_KEY: 'two' })[ref],
+    listProviders: async () => [
+      { id: 'openrouter', name: 'openrouter', baseUrl: 'http://relay.test/v1', keyEnv: 'OPENROUTER_API_KEY' },
+      { id: 'second', name: 'Second', baseUrl: 'http://relay.test/v1', keyEnv: 'OTHER_KEY' },
+      { id: 'local', name: 'Local', baseUrl: 'http://local.test/v1' },
+      { id: 'keyless', name: 'Keyless', baseUrl: 'http://relay.test/v1', keyEnv: 'UNSET' },
+    ],
+  })
+  // The same model on another key needs no model name.
+  await speech.command('provider second')
+  assert.deepEqual(speech.current, { provider: 'second', model: QWEN, voice: 'Emily_v3.1' })
+  assert.equal(spoken.at(-1).url, 'http://relay.test/v1/audio/speech')
+  assert.equal(spoken.at(-1).authorization, 'Bearer two')
+  assert.equal(service({ dir }).speech.current.provider, 'second')
+  // One that lists nothing takes typed names, and one with no key sends none.
+  assert.equal((await speech.describe('local')).models, null)
+  await assert.rejects(speech.command('provider local'), /Name a model too/)
+  await speech.command('provider local my-tts bob')
+  assert.deepEqual(speech.current, { provider: 'local', model: 'my-tts', voice: 'bob' })
+  assert.equal(spoken.at(-1).authorization, undefined)
+  // A provider that cannot be read still lets the page open.
+  const page = await speech.describe('keyless')
+  assert.match(page.problem, /Keyless has no API key/)
+  assert.equal(page.providers.length, 4)
 })
 
 test('the Settings API answers only a signed-in peer, and changes the same choice /voice does', async t => {
@@ -260,18 +285,19 @@ test('the Settings API answers only a signed-in peer, and changes the same choic
     return { status: response.status, json: await response.json() }
   }
   const page = await call('/voice')
-  assert.deepEqual(page.json.current, { model: QWEN, voice: 'Emily_v3.1' })
+  assert.deepEqual(page.json.current, { provider: 'openrouter', model: QWEN, voice: 'Emily_v3.1' })
   assert.equal(page.json.models.length, 4)
-  assert.match((await call('/voice/sample', { model: GEMINI, voice: 'Kore' })).json.audio, /^data:audio\/wav;base64,UklGR/)
+  assert.match((await call('/voice/sample', { provider: 'openrouter', model: GEMINI, voice: 'Kore' })).json.audio, /^data:audio\/wav;base64,UklGR/)
   assert.equal(speech.current.model, QWEN, 'playing a sample changes nothing')
-  assert.equal((await call('/voice', { model: GEMINI, voice: 'Kore' })).status, 200)
-  assert.deepEqual(speech.current, { model: GEMINI, voice: 'Kore' })
-  const refused = await call('/voice', { model: BLOCKED, voice: 'x' })
+  assert.equal((await call('/voice', { provider: 'openrouter', model: GEMINI, voice: 'Kore' })).status, 200)
+  assert.deepEqual(speech.current, { provider: 'openrouter', model: GEMINI, voice: 'Kore' })
+  const refused = await call('/voice', { provider: 'openrouter', model: BLOCKED, voice: 'x' })
   assert.equal(refused.status, 400)
   assert.match(refused.json.error, /guardrails/)
-  assert.equal((await call('/voice', { model: GEMINI, voice: 'nobody' })).status, 400)
-  assert.equal((await call('/voice', { model: GEMINI, voice: 'Kore' }, 'text/plain')).status, 415)
-  assert.deepEqual((await call('/voice/reset', {})).json.current, { model: QWEN, voice: 'Emily_v3.1' })
+  assert.equal((await call('/voice', { provider: 'ghost', model: GEMINI, voice: 'Kore' })).status, 400)
+  assert.equal((await call('/voice', { provider: 'openrouter', model: ' ' })).status, 400)
+  assert.equal((await call('/voice', { provider: 'openrouter', model: GEMINI, voice: 'Kore' }, 'text/plain')).status, 415)
+  assert.deepEqual((await call('/voice/reset', {})).json.current, { provider: 'openrouter', model: QWEN, voice: 'Emily_v3.1' })
   peer = undefined
   assert.equal((await call('/voice')).status, 401)
 })

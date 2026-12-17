@@ -1589,3 +1589,16 @@ test('credential reads the DSH credential store, and the environment only withou
     assert.equal(await stored(undefined).credential('FACADE_TEST_REF'), undefined)
   } finally { delete process.env.FACADE_TEST_REF }
 })
+
+test('speechProviders lists the OpenAI-compatible providers with an address', async () => {
+  const { host } = build({}, { settingsDescribe: { namespaces: [{ ns: 'llm-pi-ai', value: { providers: {
+    openrouter: { apiKeyEnv: 'OPENROUTER_API_KEY', baseURL: 'http://127.0.0.1:1/v1/', api: 'openai-completions' },
+    claude: { apiKeyEnv: 'ANTHROPIC_API_KEY', baseURL: 'https://api.anthropic.com', api: 'anthropic-messages' },
+    bare: { apiKeyEnv: 'SOME_KEY', api: 'openai-completions' },
+    local: { displayName: 'My server', baseURL: 'http://127.0.0.1:2/v1', api: 'openai-completions' },
+  } } }] } })
+  assert.deepEqual(await host.speechProviders(), [
+    { id: 'openrouter', name: 'openrouter', baseUrl: 'http://127.0.0.1:1/v1', keyEnv: 'OPENROUTER_API_KEY' },
+    { id: 'local', name: 'My server', baseUrl: 'http://127.0.0.1:2/v1' },
+  ])
+})

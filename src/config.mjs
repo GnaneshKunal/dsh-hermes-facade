@@ -124,9 +124,8 @@ export function resolveConfig(raw = {}) {
     // throughput without the priority premium, `fastest` lets a premium
     // endpoint win. Anything else reads as the first.
     fastPreset: raw.fastPreset === 'fastest' ? 'fastest' : 'fastest-standard',
-    // Spoken replies (Redde's Hermes voice): an OpenRouter speech model, one of
-    // its voices, and the DSH credential holding the key. `/voice` in a chat
-    // overrides the first two. An empty voice suits a model that takes none.
+    // Spoken replies (Redde's Hermes voice): the DSH provider asked for speech,
+    // its model and a voice. Settings or `/voice` in a chat overrides them. An empty voice suits a model that takes none.
     speechModel: typeof raw.speechModel === 'string' && raw.speechModel.length > 0
       ? raw.speechModel
       : DEFAULT_SPEECH_MODEL,
@@ -135,9 +134,9 @@ export function resolveConfig(raw = {}) {
       : (typeof raw.speechModel === 'string' && raw.speechModel.length > 0 && raw.speechModel !== DEFAULT_SPEECH_MODEL
         ? ''
         : DEFAULT_SPEECH_VOICE),
-    speechKeyEnv: typeof raw.speechKeyEnv === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw.speechKeyEnv)
-      ? raw.speechKeyEnv
-      : 'OPENROUTER_API_KEY',
+    speechProvider: typeof raw.speechProvider === 'string' && raw.speechProvider.length > 0
+      ? raw.speechProvider
+      : 'openrouter',
     lanHost,
   }
 }

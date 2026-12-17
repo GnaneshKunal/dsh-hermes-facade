@@ -1,14 +1,18 @@
 /**
- * Spoken replies: text in, speech out, through OpenRouter's speech models or
+ * Spoken replies: text in, speech out, through one of DSH's model providers or
  * DSH's own synthesis.
  *
- * OpenRouter is called at `POST /audio/speech` with the key DSH already holds.
- * DSH 0.3's read-aloud bundle adds `ctx.textToSpeech` (DeepSeek's voices); its
- * provider is offered as the model `dsh/<provider>`. Every OpenRouter model is asked for PCM, the one format all of them can send (Gemini's have
- * no MP3), and a caller that wants a file gets that PCM in a WAV container.
+ * Any provider with an OpenAI-compatible address can be asked at
+ * `POST /audio/speech`, with the key DSH already holds for it. OpenRouter also
+ * lists its speech models; for a provider that does not, the model and voice
+ * are typed. DSH 0.3's read-aloud bundle adds `ctx.textToSpeech` (DeepSeek's
+ * voices), offered as the provider `dsh`. Every model is asked for PCM, the one
+ * format all of them can send (Gemini's have no MP3), and a caller that wants a
+ * file gets that PCM in a WAV container.
  *
  * The phone has no model picker for this voice, so the choice is made with
- * `/voice` in a chat or on the facade's page in DSH's Settings, and kept in `speech.json` in the state directory.
+ * `/voice` in a chat or on the facade's page in DSH's Settings, and kept in
+ * `speech.json` in the state directory.
  *
  * @module dsh-hermes-facade/src/hermes/speech
  */
@@ -16,8 +20,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-/** OpenRouter's API root. */
-const API = 'https://openrouter.ai/api/v1'
+/** OpenRouter as DSH would name it, for a profile that has not set it up. */
+const OPENROUTER = { id: 'openrouter', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', keyEnv: 'OPENROUTER_API_KEY' }
 
 /** Longest text one request may speak. */
 export const MAX_SPEECH_CHARS = 10_000
@@ -40,14 +44,20 @@ const LIST_LIMIT = 60
 /** PCM rate when the provider does not state one. */
 const DEFAULT_RATE = 24_000
 
-/** Model id prefix of DSH's own synthesis provider. */
-const DSH_PREFIX = 'dsh/'
+/** Provider id of DSH's own synthesis. */
+const DSH = 'dsh'
+
+/** How long DSH's provider list is reused; a reply is many sentences. */
+const PROVIDERS_TTL_MS = 10 * 1000
+
+/** Longest model or voice name accepted. */
+const MAX_NAME = 200
 
 /** The command as the phone's slash panel lists it. */
 export const VOICE_COMMAND = {
   name: 'voice',
   description: 'Show or change the voice that reads replies',
-  hint: '[<voice>|voices [filter]|models [filter]|model <id> [voice]|reset]',
+  hint: '[<voice>|voices [filter]|models [filter]|model <id> [voice]|provider [<id>]|reset]',
 }
 
 /** A refusal whose message is written for the person holding the phone. */
@@ -109,18 +119,19 @@ export function cutSentences(text) {
  * @param {number} status HTTP status.
  * @param {any} body parsed error body.
  * @param {string} model model asked for.
+ * @param {string} provider provider's name.
  * @returns {string} message.
  */
-function refusalOf(status, body, model) {
+function refusalOf(status, body, model, provider) {
   const reasons = body?.error?.metadata?.ineligibility_reasons
   if (Array.isArray(reasons) && reasons.some(entry => String(entry?.reason ?? '').includes('guardrail'))) {
-    return 'Your OpenRouter workspace\'s guardrails do not allow ' + model + '. Pick another with /voice models, or change the guardrail.'
+    return 'The guardrails on the ' + provider + ' key do not allow ' + model + '. Pick another model, or change the guardrail.'
   }
-  if (status === 401) return 'OpenRouter refused the API key.'
-  if (status === 402) return 'The OpenRouter account is out of credits.'
-  if (status === 429) return 'OpenRouter is rate limiting ' + model + '. Try again shortly.'
+  if (status === 401) return provider + ' refused its API key.'
+  if (status === 402) return 'The ' + provider + ' account is out of credits.'
+  if (status === 429) return provider + ' is rate limiting ' + model + '. Try again shortly.'
   const said = typeof body?.error?.message === 'string' ? body.error.message.slice(0, 300) : 'HTTP ' + status
-  return 'OpenRouter could not speak with ' + model + ': ' + said
+  return provider + ' could not speak with ' + model + ': ' + said
 }
 
 /**
@@ -129,7 +140,9 @@ function refusalOf(status, body, model) {
  * @param {string} options.dir state directory.
  * @param {string} options.model configured model.
  * @param {string} options.voice configured voice ('' for none).
- * @param {string} options.keyEnv credential reference of the OpenRouter key.
+ * @param {string} [options.provider] configured provider id.
+ * @param {() => Promise<Array<{id: string, name: string, baseUrl: string, keyEnv?: string}>>} [options.listProviders] reads
+ *   DSH's OpenAI-compatible providers.
  * @param {(ref: string) => Promise<string|undefined>} options.resolveKey reads a credential.
  * @param {() => object|undefined} [options.hostSpeech] reads DSH's `textToSpeech` service.
  * @param {typeof fetch} [options.fetch] HTTP client.
@@ -137,19 +150,21 @@ function refusalOf(status, body, model) {
  * @param {object} [options.logger] logger.
  * @returns {object} service.
  */
-export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech = () => undefined, fetch: request = fetch, stallMs = STALL_MS, logger = console }) {
+export function createSpeech({ dir, provider = OPENROUTER.id, model, voice, listProviders = async () => [], resolveKey, hostSpeech = () => undefined, fetch: request = fetch, stallMs = STALL_MS, logger = console }) {
   const file = join(dir, 'speech.json')
-  const configured = { model, voice }
+  const configured = { provider, model, voice }
   let current = readChoice() ?? configured
-  let catalog
-  let catalogAt = 0
+  /** provider id -> {at, rows} */
+  const catalogs = new Map()
+  let known
+  let knownAt = 0
 
-  /** @returns {{model: string, voice: string}|undefined} the choice kept by /voice. */
+  /** @returns {{provider: string, model: string, voice: string}|undefined} the choice kept by /voice. */
   function readChoice() {
     try {
       const kept = JSON.parse(readFileSync(file, 'utf8'))
       if (typeof kept?.model !== 'string' || kept.model.length === 0) return undefined
-      return { model: kept.model, voice: typeof kept.voice === 'string' ? kept.voice : '' }
+      return { provider: typeof kept.provider === 'string' ? kept.provider : OPENROUTER.id, model: kept.model, voice: typeof kept.voice === 'string' ? kept.voice : '' }
     } catch {
       return undefined
     }
@@ -157,7 +172,7 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
 
   /**
    * Keep a choice across restarts.
-   * @param {{model: string, voice: string}} choice choice.
+   * @param {{provider: string, model: string, voice: string}} choice choice.
    * @returns {void}
    */
   function keep(choice) {
@@ -173,18 +188,16 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
    * @param {string} text text.
    * @param {object} [options] options.
    * @param {AbortSignal} [options.signal] stops the request.
-   * @param {{model: string, voice: string}} [options.choice] voice to use instead of the current one.
+   * @param {{provider: string, model: string, voice: string}} [options.choice] voice to use instead of the current one.
    * @returns {AsyncGenerator<{rate: number, channels: number, pcm: Buffer}>} audio.
    */
   async function * stream(text, { signal, choice = current } = {}) {
-    if (choice.model.startsWith(DSH_PREFIX)) {
+    if (choice.provider === DSH) {
       yield * hostStream(text, choice, signal)
       return
     }
-    const key = await resolveKey(keyEnv)
-    if (typeof key !== 'string' || key.length === 0) {
-      throw new SpeechError('No OpenRouter key: set ' + keyEnv + ' in DSH (Settings, Models) to read replies aloud.')
-    }
+    const route = await routeOf(choice.provider)
+    const headers = { 'content-type': 'application/json', ...await authorizationOf(route) }
     const stall = new AbortController()
     let timer
     const alive = () => {
@@ -193,9 +206,9 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
     }
     alive()
     try {
-      const response = await request(API + '/audio/speech', {
+      const response = await request(route.baseUrl + '/audio/speech', {
         method: 'POST',
-        headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify({
           model: choice.model,
           input: text,
@@ -205,9 +218,9 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
         signal: signal === undefined ? stall.signal : AbortSignal.any([signal, stall.signal]),
       })
       const type = response.headers.get('content-type') ?? ''
-      if (!response.ok || !type.startsWith('audio/')) {
+      if (!response.ok || /json|text\//.test(type)) {
         const body = await response.json().catch(() => undefined)
-        throw new SpeechError(refusalOf(response.status, body, choice.model))
+        throw new SpeechError(refusalOf(response.status, body, choice.model, route.name))
       }
       const rate = Number(/rate=(\d+)/.exec(type)?.[1]) || DEFAULT_RATE
       const channels = Number(/channels=(\d+)/.exec(type)?.[1]) || 1
@@ -226,16 +239,57 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
   }
 
   /**
+   * The providers speech can be asked of: DSH's own OpenAI-compatible ones,
+   * and OpenRouter even where the profile has not set it up.
+   * @returns {Promise<Array<{id: string, name: string, baseUrl: string, keyEnv?: string}>>} providers.
+   */
+  async function routes() {
+    if (known !== undefined && Date.now() - knownAt < PROVIDERS_TTL_MS) return known
+    let rows = []
+    try {
+      rows = await listProviders()
+    } catch (error) {
+      logger.warn?.('hermes-gateway: DSH\'s providers could not be read: ' + String(error?.message ?? error))
+    }
+    known = rows.some(row => row.id === OPENROUTER.id) ? rows : [OPENROUTER, ...rows]
+    knownAt = Date.now()
+    return known
+  }
+
+  /**
+   * One provider by id.
+   * @param {string} id id.
+   * @returns {Promise<object>} provider.
+   */
+  async function routeOf(id) {
+    const route = (await routes()).find(row => row.id === id)
+    if (route === undefined) throw new SpeechError('DSH has no provider ' + id + ' that can be asked for speech.')
+    return route
+  }
+
+  /**
+   * The key header for a provider; one without a key (a local server) gets none.
+   * @param {object} route provider.
+   * @returns {Promise<object>} headers.
+   */
+  async function authorizationOf(route) {
+    if (route.keyEnv === undefined) return {}
+    const key = await resolveKey(route.keyEnv)
+    if (typeof key !== 'string' || key.length === 0) throw new SpeechError(route.name + ' has no API key: set ' + route.keyEnv + ' in DSH (Settings, Models).')
+    return { authorization: 'Bearer ' + key }
+  }
+
+  /**
    * Speak one text through DSH's own provider.
    * @param {string} text text.
-   * @param {{model: string, voice: string}} choice voice.
+   * @param {{provider: string, model: string, voice: string}} choice voice.
    * @param {AbortSignal} [signal] stops the synthesis.
    * @returns {AsyncGenerator<{rate: number, channels: number, pcm: Buffer}>} audio.
    */
   async function * hostStream(text, choice, signal) {
     const service = hostSpeech()
     const provider = hostProvider()
-    if (provider === undefined || DSH_PREFIX + provider.id !== choice.model) {
+    if (provider === undefined || provider.id !== choice.model) {
       throw new SpeechError('DSH\'s own voice is not available. Turn on its read-aloud plugin, or pick another model.')
     }
     if (provider.availability?.phase === 'unavailable') {
@@ -282,34 +336,30 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
   }
 
   /**
-   * Every model on offer, DSH's own first. Without OpenRouter's list, DSH's
-   * provider is still offered.
-   * @returns {Promise<Array<{id: string, name: string, voices: string[]}>>} models.
+   * The speech models a provider lists.
+   * @param {string} id provider id.
+   * @returns {Promise<Array<{id: string, name: string, voices: string[]}>|null>} models, or null for a
+   *   provider that publishes no list, whose models are typed.
    */
-  async function models() {
-    const own = hostProvider()
-    const rows = own === undefined ? [] : [{ id: DSH_PREFIX + own.id, name: own.name + ' (built into DSH)', voices: [...own.voices] }]
-    try {
-      return [...rows, ...await openRouterModels()]
-    } catch (error) {
-      if (rows.length === 0) throw error
-      return rows
+  async function models(id) {
+    if (id === DSH) {
+      const own = hostProvider()
+      return own === undefined ? [] : [{ id: own.id, name: own.name, voices: [...own.voices] }]
     }
-  }
-
-  /**
-   * The speech models OpenRouter serves.
-   * @returns {Promise<Array<{id: string, name: string, voices: string[]}>>} models.
-   */
-  async function openRouterModels() {
-    if (catalog !== undefined && Date.now() - catalogAt < CATALOG_TTL_MS) return catalog
+    const kept = catalogs.get(id)
+    if (kept !== undefined && Date.now() - kept.at < CATALOG_TTL_MS) return kept.rows
+    const route = await routeOf(id)
     let rows
     try {
-      const response = await request(API + '/audio/speech/models', { signal: AbortSignal.timeout(stallMs) })
+      const response = await request(route.baseUrl + '/audio/speech/models', {
+        headers: await authorizationOf(route), signal: AbortSignal.timeout(stallMs),
+      })
       rows = response.ok ? (await response.json())?.data : undefined
-    } catch { /* reported below */ }
-    if (!Array.isArray(rows)) throw new SpeechError('OpenRouter\'s list of speech models could not be read.', 502)
-    catalog = rows.filter(row => typeof row?.id === 'string').map(row => {
+    } catch (error) {
+      if (error instanceof SpeechError) throw error
+    }
+    if (!Array.isArray(rows)) return null
+    const listed = rows.filter(row => typeof row?.id === 'string').map(row => {
       const speech = (Array.isArray(row.output_modalities) ? row.output_modalities : []).find(entry => entry?.type === 'speech')
       const voices = speech?.supported_parameters?.voice?.values
       return {
@@ -318,13 +368,22 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
         voices: Array.isArray(voices) ? voices.filter(entry => typeof entry === 'string') : [],
       }
     })
-    catalogAt = Date.now()
-    return catalog
+    catalogs.set(id, { at: Date.now(), rows: listed })
+    return listed
+  }
+
+  /** @returns {Promise<Array<{id: string, name: string}>>} every provider, DSH's own voice last. */
+  async function providers() {
+    const own = hostProvider()
+    return [
+      ...(await routes()).map(({ id, name }) => ({ id, name })),
+      ...(own === undefined ? [] : [{ id: DSH, name: 'DSH read aloud (' + own.name + ')' }]),
+    ]
   }
 
   /**
    * Try a choice aloud, and keep it only if it speaks.
-   * @param {{model: string, voice: string}} choice choice.
+   * @param {{provider: string, model: string, voice: string}} choice choice.
    * @returns {Promise<string>} what to tell the person.
    */
   async function change(choice) {
@@ -340,23 +399,34 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
   }
 
   /**
-   * What the Settings page draws.
-   * @returns {Promise<object>} current and configured choice, and the models.
+   * What the Settings page draws for one provider.
+   * @param {string} [id] provider id; the current one when omitted.
+   * @returns {Promise<object>} choice, providers, and that provider's models.
    */
-  async function describe() {
-    return { current, configured, models: await models() }
+  async function describe(id = current.provider) {
+    let listed = []
+    let problem
+    try {
+      listed = await models(id)
+    } catch (error) {
+      // The page must still open, to pick another provider.
+      if (!(error instanceof SpeechError)) throw error
+      problem = error.message
+    }
+    return { current, providers: await providers(), provider: id, models: listed, ...(problem === undefined ? {} : { problem }) }
   }
 
   /**
-   * Check a choice the Settings page sent against what is on offer.
-   * @param {{model?: unknown, voice?: unknown}} wanted choice.
-   * @returns {Promise<{model: string, voice: string}>} choice.
+   * Read a choice the Settings page sent. The names may be typed, so they are
+   * not matched to a list; change() keeps only what speaks.
+   * @param {{provider?: unknown, model?: unknown, voice?: unknown}} wanted choice.
+   * @returns {Promise<{provider: string, model: string, voice: string}>} choice.
    */
-  async function choiceOf({ model: id, voice: name = '' }) {
-    const row = (await models()).find(entry => entry.id === id)
-    if (row === undefined) throw new SpeechError('That model is not on offer.')
-    if (row.voices.length === 0 ? name !== '' : !row.voices.includes(name)) throw new SpeechError(row.id + ' has no such voice.')
-    return { model: row.id, voice: name }
+  async function choiceOf(wanted) {
+    const [id, name, voiceName] = [wanted.provider, wanted.model, wanted.voice ?? ''].map(value => (typeof value === 'string' ? value.trim() : ''))
+    if (name.length === 0 || name.length > MAX_NAME || voiceName.length > MAX_NAME) throw new SpeechError('Name a model.')
+    if (id !== DSH) await routeOf(id)
+    return { provider: id, model: name, voice: voiceName }
   }
 
   /**
@@ -373,6 +443,7 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
         '',
         '- `/voice voices` lists its voices, `/voice <name>` picks one',
         '- `/voice models` lists the models, `/voice model <id>` picks one',
+        '- `/voice provider` lists the providers, `/voice provider <id>` picks one',
         '- `/voice reset` goes back to the configured voice',
         '- or use Settings → Hermes Facade in DSH',
         '',
@@ -380,24 +451,47 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
       ].join('\n')
     }
     if (word === 'reset') return change(configured)
-    if (word === 'models') {
-      const rows = (await models()).filter(row => matches(row.id + ' ' + row.name, rest))
-      return listOf('Speech models', rows.map(row => row.id), current.model, rest)
+    if (word === 'provider' || word === 'providers') {
+      const all = await providers()
+      if (others.length === 0) return listOf('Voice providers', all.map(row => row.id), current.provider, '')
+      const id = pick(all.map(row => row.id), others[0], 'provider')
+      const rows = await models(id)
+      if (others[1] !== undefined) return change(choose(id, rows, others[1], others[2]))
+      // The same model where the new provider has it: often only the key differs.
+      const same = rows?.find(row => row.id === current.model)
+      if (same !== undefined) return change({ provider: id, model: same.id, voice: defaultVoiceOf(same) })
+      if (id === DSH && rows.length > 0) return change({ provider: id, model: rows[0].id, voice: defaultVoiceOf(rows[0]) })
+      throw new SpeechError('Name a model too: /voice provider ' + id + ' <model> [voice].')
     }
-    if (word === 'model') {
-      if (others.length === 0) return command('models')
-      const all = await models()
-      const picked = all.find(row => row.id === pick(all.map(entry => entry.id), others[0], 'model'))
-      const wanted = others[1]
-      // A model with no voice list takes no voice at all.
-      const named = wanted === undefined ? defaultVoiceOf(picked) : pick(picked.voices, wanted, 'voice')
-      return change({ model: picked.id, voice: named })
+    const rows = await models(current.provider)
+    if (word === 'models' || (word === 'model' && others.length === 0)) {
+      if (rows === null) return current.provider + ' does not list its speech models. Type one: `/voice model <id> [voice]`.'
+      const shown = rows.filter(row => matches(row.id + ' ' + row.name, rest))
+      return listOf('Speech models', shown.map(row => row.id), current.model, rest)
     }
-    const voices = (await models()).find(row => row.id === current.model)?.voices ?? []
+    if (word === 'model') return change(choose(current.provider, rows, others[0], others[1]))
+    const voices = rows?.find(row => row.id === current.model)?.voices
     if (word === 'voices') {
+      if (voices === undefined) return 'The voices of ' + current.model + ' are not listed. Type one: `/voice <name>`.'
       return listOf('Voices of ' + current.model, voices.filter(name => matches(name, rest)), current.voice, rest)
     }
-    return change({ model: current.model, voice: pick(voices, word, 'voice') })
+    return change({ ...current, voice: voices === undefined ? word : pick(voices, word, 'voice') })
+  }
+
+  /**
+   * The choice typed words mean, matched to the provider's list where it has one.
+   * @param {string} id provider id.
+   * @param {Array<object>|null} rows its models.
+   * @param {string} typedModel typed model.
+   * @param {string} [typedVoice] typed voice.
+   * @returns {{provider: string, model: string, voice: string}} choice.
+   */
+  function choose(id, rows, typedModel, typedVoice) {
+    if (rows === null) return { provider: id, model: typedModel, voice: typedVoice ?? '' }
+    const name = pick(rows.map(row => row.id), typedModel, 'model')
+    const row = rows.find(entry => entry.id === name)
+    // A model with no voice list takes no voice at all.
+    return { provider: id, model: name, voice: typedVoice === undefined ? defaultVoiceOf(row) : pick(row.voices, typedVoice, 'voice') }
   }
 
   /**
@@ -407,7 +501,7 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
    * @returns {string} voice, or '' for a model that takes none.
    */
   function defaultVoiceOf(row) {
-    return [configured.voice, current.voice].find(name => row.voices.includes(name)) ??
+    return [current.voice, configured.voice].find(name => row.voices.includes(name)) ??
       row.voices.find(name => /^en[-_]|[-_]en$|^a[fm]_/i.test(name)) ?? row.voices[0] ?? ''
   }
 
@@ -416,11 +510,12 @@ export function createSpeech({ dir, model, voice, keyEnv, resolveKey, hostSpeech
 
 /**
  * How a choice is named to the person.
- * @param {{model: string, voice: string}} choice choice.
+ * @param {{provider: string, model: string, voice: string}} choice choice.
  * @returns {string} label.
  */
 function labelOf(choice) {
-  return choice.model + (choice.voice.length > 0 ? ' (' + choice.voice + ')' : '')
+  return choice.model + (choice.voice.length > 0 ? ' (' + choice.voice + ')' : '') +
+    (choice.provider === OPENROUTER.id ? '' : ' on ' + (choice.provider === DSH ? 'DSH' : choice.provider))
 }
 
 /**
@@ -437,7 +532,7 @@ function matches(name, filter) {
  * The one name a typed word means.
  * @param {string[]} names names on offer.
  * @param {string} typed typed word.
- * @param {string} kind 'model' or 'voice'.
+ * @param {string} kind 'model', 'voice' or 'provider'.
  * @returns {string} name.
  */
 function pick(names, typed, kind) {
