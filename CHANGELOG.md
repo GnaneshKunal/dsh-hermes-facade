@@ -5,6 +5,8 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-19
+
 ### Fixed
 
 - **Images attach from clients that send them over the socket (Hermes listener).** They call
