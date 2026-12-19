@@ -5,6 +5,14 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Fixed
+
+- **Images attach from clients that send them over the socket (Hermes listener).** They call
+  `image.attach_bytes`, which answered "method not found"; only Hermex's
+  `POST /api/chat/image-upload` worked. The image now waits for the chat's next message and
+  reaches the model with it. `image.detach` drops one removed before sending. PNG, JPEG,
+  WebP and GIF up to 25 MiB.
+
 ## [0.5.0] - 2026-12-17
 
 ### Security
