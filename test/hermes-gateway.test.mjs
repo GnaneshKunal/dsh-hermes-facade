@@ -8,7 +8,7 @@ import test from 'node:test'
 import { createFacadeServer } from '../src/server.mjs'
 import { latestTranscriptWindow } from '../src/hermes/shapes.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
-import { compressReplyOf, displayStatusOf, setupStatusOf } from '../src/hermes/methods.mjs'
+import { compressReplyOf, createMethods, displayStatusOf, setupStatusOf } from '../src/hermes/methods.mjs'
 import { openTurnOf } from '../src/hermes/foreign.mjs'
 import { createMockHost } from '../scripts/standalone.mjs'
 import { installFakeGh } from './fake-gh.mjs'
@@ -622,6 +622,114 @@ test('file.attach carries a document larger than the old 8 MiB frame cap', async
     await harness.gateway.close()
     await harness.facade.close()
   }
+})
+
+test('image.attach_bytes queues an image for the chat\'s next prompt only', async () => {
+  const harness = await boot()
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK9GkAAAAABJRU5ErkJggg=='
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    const send = async text => {
+      const reply = await socket.call('prompt.submit', { session_id: sessionId, text })
+      assert.equal(reply.result?.status, 'streaming', JSON.stringify(reply.error))
+      await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      return harness.host.lastPrompt()
+    }
+    let sessionId
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      // A new chat is a draft: the attach comes before its DSH session exists.
+      sessionId = (await socket.call('session.create', { profile: 'default' })).result.session_id
+      // The bytes decide the type; this name lies.
+      const first = await socket.call('image.attach_bytes', { session_id: sessionId, content_base64: png, filename: 'my photo.jpg' })
+      assert.equal(first.result.attached, true)
+      assert.equal(first.result.count, 1)
+      assert.ok(first.result.path.startsWith(harness.uploadsDir + '/'))
+      assert.ok(first.result.path.endsWith('-my_photo.png'))
+      const second = await socket.call('image.attach_bytes', { session_id: sessionId, data: 'data:image/png;base64,' + png })
+      assert.equal(second.result.count, 2)
+      const other = await socket.call('image.attach_bytes', { session_id: 'another-chat', content_base64: png })
+      assert.equal(other.result.count, 1)
+
+      const detached = await socket.call('image.detach', { session_id: sessionId, path: second.result.path })
+      assert.deepEqual(detached.result, { detached: true, count: 1 })
+
+      const prompt = await send('what is this?')
+      assert.equal(prompt.text, 'what is this?')
+      assert.deepEqual(prompt.images.map(image => [image.path, image.mediaType]), [[realpathSync(first.result.path), 'image/png']])
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('an attached image sends once, and alone it still has text for history', async () => {
+  const harness = await boot()
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK9GkAAAAABJRU5ErkJggg=='
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const attached = await socket.call('image.attach_bytes', { session_id: 'sess-mock', content_base64: png })
+      await socket.call('prompt.submit', { session_id: 'sess-mock', text: '' })
+      await socket.waitFor(frame => frame.params?.type === 'message.complete')
+      assert.equal(harness.host.lastPrompt().images.length, 1)
+      assert.equal(harness.host.lastPrompt().text, attached.result.text)
+      const empty = await socket.call('prompt.submit', { session_id: 'sess-mock', text: '' })
+      assert.equal(empty.error.code, -32602)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('image.attach_bytes refuses what is not an image DSH takes', async () => {
+  const harness = await boot()
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      const code = async params => (await socket.call('image.attach_bytes', { session_id: 'sess-mock', ...params })).error?.code
+      assert.equal(await code({}), 4015)
+      assert.equal(await code({ content_base64: 'not base64!' }), 4017)
+      assert.equal(await code({ content_base64: Buffer.from('plain text').toString('base64'), filename: 'x.png' }), 4016)
+    } finally {
+      socket.ws.close()
+    }
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+  }
+})
+
+test('a refused prompt keeps its attached image for the next try', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-attach-'))
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK9GkAAAAABJRU5ErkJggg=='
+  const sent = []
+  const methods = createMethods({
+    uploadsDir: dir,
+    sessions: { resolve: id => id, promote: async id => id, draft: () => undefined, isDraft: () => false, ownerOf: () => undefined },
+    runner: {
+      async start(input) {
+        sent.push(input)
+        if (sent.length === 1) throw new Error('DSH refused')
+        return { status: 'streaming' }
+      },
+    },
+  })
+  await methods.dispatch('image.attach_bytes', { session_id: 's', content_base64: png })
+  await assert.rejects(methods.dispatch('prompt.submit', { session_id: 's', text: 'look' }), /DSH refused/)
+  await methods.dispatch('prompt.submit', { session_id: 's', text: 'look' })
+  assert.deepEqual(sent.map(input => input.images.length), [1, 1])
 })
 
 test('file.attach stages a document and returns its @file reference', async () => {

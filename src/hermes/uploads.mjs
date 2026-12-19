@@ -43,3 +43,20 @@ export function decodeUpload(value, maxBytes) {
 export function imageMediaType(path) {
   return ({ '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' })[extname(path).toLowerCase()] ?? null
 }
+
+/**
+ * The image type its leading bytes declare, or null when DSH cannot take it.
+ *
+ * DSH compares an image part's media type with the decoded bytes, so a client's
+ * filename is never trusted: phones name a JPEG `.png`, or send HEIC.
+ * @param {Buffer} bytes image bytes.
+ * @returns {{mediaType: string, extension: string}|null} type and leaf extension.
+ */
+export function sniffImage(bytes) {
+  const head = bytes.subarray(0, 12).toString('latin1')
+  if (head.startsWith('\x89PNG\r\n\x1a\n')) return { mediaType: 'image/png', extension: '.png' }
+  if (head.startsWith('\xff\xd8\xff')) return { mediaType: 'image/jpeg', extension: '.jpg' }
+  if (head.startsWith('GIF87a') || head.startsWith('GIF89a')) return { mediaType: 'image/gif', extension: '.gif' }
+  if (head.startsWith('RIFF') && head.slice(8) === 'WEBP') return { mediaType: 'image/webp', extension: '.webp' }
+  return null
+}

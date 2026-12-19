@@ -12,7 +12,7 @@
 import { randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
 import { mkdir, realpath, writeFile } from 'node:fs/promises'
-import { basename, join, sep } from 'node:path'
+import { basename, extname, join, sep } from 'node:path'
 
 import { approvalInfoOf, ASK_PRESET, AUTO_PRESET, FULL_ACCESS_PRESET, presetForMode, readPreset } from './approvals.mjs'
 import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
@@ -27,7 +27,7 @@ const FAST_WORDS = {
   ultrafast: 'ultrafast', ultra: 'ultrafast', auto: 'auto', cold: 'cold',
 }
 import { fastInfoOf, infoPayload } from './turn.mjs'
-import { decodeUpload, imageMediaType, sanitizeUploadName } from './uploads.mjs'
+import { decodeUpload, imageMediaType, sanitizeUploadName, sniffImage } from './uploads.mjs'
 import { profilesListBody, profileRow, PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
 import { BOT_CHAT_TITLE, createProfileMethods } from './profiles.mjs'
 import { capabilitiesReply, completeControl, completeProfilesList, EMPTY_REPLIES } from './upstream-shapes.mjs'
@@ -48,6 +48,9 @@ function rpcError(code, message) {
   error.rpcCode = code
   return error
 }
+
+/** Largest image `image.attach_bytes` takes, as on a Hermes host. */
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024
 
 /** Hermex goal subcommands DSH's `/goal` grammar has no equivalent for. */
 const GOAL_RESERVED_VERBS = ['wait', 'gate', 'draft', 'unwait']
@@ -286,6 +289,24 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
     }
     return { text, images }
   }
+
+  /**
+   * Images `image.attach_bytes` queued for a chat's next prompt, oldest first.
+   * Each keeps the id it was attached under: a draft gets its DSH session id on
+   * its first prompt, so chats are compared by what their ids resolve to.
+   */
+  let attachedImages = []
+
+  /**
+   * The images waiting for a chat's next prompt.
+   * @param {string} sessionId client id.
+   * @returns {Array<object>} queued images.
+   */
+  function attachedTo(sessionId) {
+    const backendId = sessions.resolve(sessionId)
+    return attachedImages.filter(image => sessions.resolve(image.sessionId) === backendId)
+  }
+
   /** Cached catalog/reasoning defaults for chats that have no DSH session yet. */
   let defaultsCache
 
@@ -1072,22 +1093,79 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       case 'prompt.submit': {
         const sessionId = String(p.session_id ?? '')
         if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
-        const { text, images } = await extractImages(typeof p.text === 'string' ? p.text : '')
+        const extracted = await extractImages(typeof p.text === 'string' ? p.text : '')
+        // Taken before the next await, so two sends cannot both carry an image.
+        const attached = attachedTo(sessionId)
+        attachedImages = attachedImages.filter(image => !attached.includes(image))
+        const named = new Set(extracted.images.map(image => image.path))
+        const images = [
+          ...extracted.images,
+          ...attached.filter(image => !named.has(image.path)).map(({ path, mediaType, name }) => ({ path, mediaType, name })),
+        ]
+        // History drops a message without text, so an image sent alone gets
+        // the line Hermes uses for one.
+        const text = extracted.text.trim().length === 0 && attached.length > 0
+          ? attached.map(image => '[User attached image: ' + image.name + ']').join('\n')
+          : extracted.text
         // Validate before promoting: an empty prompt used to create the DSH
         // session first and then fail, burning the draft's id for nothing.
         if (text.trim().length === 0 && images.length === 0) throw rpcError(-32602, 'text required')
         // The first prompt is when a draft becomes a real DSH session, in the
         // folder the composer picked (or the host default when it picked none).
         try {
-          await sessions.promote(sessionId)
+          try {
+            await sessions.promote(sessionId)
+          } catch (error) {
+            throw rpcError(-32000, String(error?.message ?? error))
+          }
+          await applyPendingPreset(sessionId)
+          await applyPendingFast(sessionId)
+          const accepted = await runner.start({ sessionId, text, images })
+          bumpRevision(sessionId)
+          return accepted
         } catch (error) {
-          throw rpcError(-32000, String(error?.message ?? error))
+          // The app puts a refused message back in the composer; its images
+          // must still be there when it is sent again.
+          attachedImages = [...attached, ...attachedImages]
+          throw error
         }
-        await applyPendingPreset(sessionId)
-        await applyPendingFast(sessionId)
-        const accepted = await runner.start({ sessionId, text, images })
-        bumpRevision(sessionId)
-        return accepted
+      }
+      case 'image.attach_bytes': {
+        // The Hermes apps send the bytes here and then a prompt that does not
+        // name them: the image waits for the chat's next prompt.submit.
+        const sessionId = String(p.session_id ?? '')
+        if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+        const payload = String(p.content_base64 || p.data || '').replace(/^data:[^,]*,/i, '').replace(/\s+/g, '')
+        if (payload.length === 0) throw rpcError(4015, 'content_base64 required')
+        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(payload)) throw rpcError(4017, 'data is not valid base64')
+        const bytes = Buffer.from(payload, 'base64')
+        if (bytes.length === 0) throw rpcError(4017, 'image is empty')
+        if (bytes.length > MAX_IMAGE_BYTES) throw rpcError(4018, 'image is too large (the limit is 25 MiB)')
+        const type = sniffImage(bytes)
+        if (type === null) throw rpcError(4016, 'unsupported image: send a PNG, JPEG, WebP or GIF')
+        const leaf = sanitizeUploadName(p.filename, 'image')
+        const stem = leaf.slice(0, leaf.length - extname(leaf).length) || 'image'
+        await mkdir(uploadsDir, { recursive: true, mode: 0o700 })
+        const target = join(uploadsDir, randomUUID() + '-' + stem + type.extension)
+        await writeFile(target, bytes, { mode: 0o600 })
+        const name = basename(target)
+        // Resolved first: a send during the await replaces the list.
+        const path = await realpath(target)
+        attachedImages.push({ sessionId, attachedPath: target, path, mediaType: type.mediaType, name })
+        return {
+          attached: true, path: target, count: attachedTo(sessionId).length,
+          remainder: '', text: '[User attached image: ' + name + ']', bytes: bytes.length, name,
+        }
+      }
+      case 'image.detach': {
+        // The user removed the image from the composer before sending.
+        const sessionId = String(p.session_id ?? '')
+        if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+        const path = String(p.path ?? '').trim()
+        if (path.length === 0) throw rpcError(4015, 'path required')
+        const dropped = attachedTo(sessionId).filter(image => image.attachedPath === path)
+        attachedImages = attachedImages.filter(image => !dropped.includes(image))
+        return { detached: dropped.length > 0, count: attachedTo(sessionId).length }
       }
       case 'file.attach': {
         // A document is staged under the facade's uploads directory; its
