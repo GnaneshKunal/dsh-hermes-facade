@@ -295,8 +295,9 @@ const RASTER_IMAGE_PATH = /^\/.*\.(?:bmp|gif|heic|heif|ico|jpe?g|png|tiff?|webp)
 /**
  * The image file one tool call looked at, or undefined.
  *
- * DSH's `read_image` answers with an envelope naming the file (`<path>`) beside
- * an image block. Inside a `run_code` program the same content is logged as
+ * DSH's `read_image` records the file as `meta.path` beside an image block. The
+ * result text names it too, but any tool can write that. Inside a `run_code`
+ * program the same content is logged as
  * `tool/ptc-dispatch` before the program's own `tool/result`, so it is kept in
  * `nested` and handed to the program's row, the only one the client draws.
  *
@@ -308,7 +309,10 @@ const RASTER_IMAGE_PATH = /^\/.*\.(?:bmp|gif|heic|heif|ico|jpe?g|png|tiff?|webp)
  */
 export function toolImageOf(event, nested) {
   const data = event?.data ?? {}
-  const pathIn = content => imageRefsOf(content).map(ref => ref.path).find(path => RASTER_IMAGE_PATH.test(path ?? ''))
+  const pathIn = content => {
+    const path = data.meta?.path
+    return typeof path === 'string' && RASTER_IMAGE_PATH.test(path) && content?.some?.(block => block?.type === 'image') === true ? path : undefined
+  }
   if (event?.type === 'tool/ptc-dispatch') {
     const callId = String(data.rootCallId ?? data.parentCallId ?? '')
     const path = data.isError === true ? undefined : pathIn(data.content)

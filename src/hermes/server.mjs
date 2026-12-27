@@ -962,7 +962,8 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       if (image === undefined) return text
       imageRoots ??= fileRoots()
       const path = await loadableImage(image, imageRoots)
-      return path === undefined ? text : JSON.stringify({ result: text, image_path: path })
+      // Without any text the client would print the envelope's keys instead.
+      return path === undefined ? text : JSON.stringify({ result: text.trim().length > 0 ? text : basename(path), image_path: path })
     }
     // Build the complete display-row list first: real transcript rows plus one
     // tool row after each assistant call. Hermex pages by *display rows*, not

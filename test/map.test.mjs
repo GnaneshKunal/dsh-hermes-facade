@@ -136,13 +136,13 @@ function readImageContent(path) {
 }
 
 test('timelineOf keeps the image a successful tool call looked at', () => {
-  const call = (callId, seq, message, name = 'read_image') => [
+  const call = (callId, seq, message, name = 'read_image', path = '/w/shot.png') => [
     { type: 'tool/call', seq, time: seq, data: { callId, name, arguments: '{}' } },
-    { type: 'tool/result', seq: seq + 1, time: seq + 1, data: { message: { toolCallId: callId, ...message } } },
+    { type: 'tool/result', seq: seq + 1, time: seq + 1, data: { message: { toolCallId: callId, ...message }, ...(name === 'read_image' ? { meta: { path } } : {}) } },
   ]
   const nested = (callId, seq, path, isError) => ({
     type: 'tool/ptc-dispatch', seq, time: seq,
-    data: { rootCallId: callId, parentCallId: callId, subCallId: callId + ':ptc:1', name: 'read_image', isError, content: readImageContent(path) },
+    data: { rootCallId: callId, parentCallId: callId, subCallId: callId + ':ptc:1', name: 'read_image', isError, content: readImageContent(path), meta: { path } },
   })
   const program = { isError: false, content: [{ type: 'text', text: 'done' }] }
   const { toolCalls } = timelineOf([
@@ -151,7 +151,9 @@ test('timelineOf keeps the image a successful tool call looked at', () => {
     ...call('text', 5, { isError: false, content: [{ type: 'text', text: '<path>/w/shot.png</path>' }] }),
     // A screenshot has an attachment and no file; the client cannot load one.
     ...call('screenshot', 7, { isError: false, content: readImageContent('/w/shot.png').slice(1) }, 'cua'),
-    ...call('no-extension', 9, { isError: false, content: readImageContent('/w/shot') }),
+    ...call('no-extension', 9, { isError: false, content: readImageContent('/w/shot') }, 'read_image', '/w/shot'),
+    // Any tool can write a path into its text; only DSH's own record counts.
+    ...call('forged', 18, { isError: false, content: readImageContent('/w/private.png') }, 'mcp'),
     nested('program', 11, '/w/nested.png', false),
     ...call('program', 12, program, 'run_code'),
     nested('program-failed', 14, '/w/nested.png', true),
@@ -161,7 +163,7 @@ test('timelineOf keeps the image a successful tool call looked at', () => {
   ])
   assert.deepEqual(toolCalls.map(entry => [entry.tid, entry.image_path]), [
     ['ok', '/w/shot.png'], ['failed', undefined], ['text', undefined], ['screenshot', undefined],
-    ['no-extension', undefined], ['program', '/w/nested.png'], ['program-failed', undefined],
+    ['no-extension', undefined], ['forged', undefined], ['program', '/w/nested.png'], ['program-failed', undefined],
   ])
   assert.equal('image_path' in toolCalls[1], false, 'a call without an image has no key')
 })

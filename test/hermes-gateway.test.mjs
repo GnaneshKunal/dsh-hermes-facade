@@ -4503,21 +4503,21 @@ test('a tool row shows the image its call looked at, live and after reopening', 
   const envelope = path => '<path>' + path + '</path>\n<type>image</type>'
   const image = { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', bytes: 6, width: 1, height: 1 } }
   const calls = [
-    { callId: 'img-ok', content: [{ type: 'text', text: envelope(shot) }, image] },
-    { callId: 'img-failed', isError: true, content: [{ type: 'text', text: envelope(shot) }, image] },
+    { callId: 'img-ok', path: shot, content: [{ type: 'text', text: envelope(shot) }, image] },
+    { callId: 'img-failed', path: shot, isError: true, content: [{ type: 'text', text: envelope(shot) }, image] },
     { callId: 'img-none', content: [{ type: 'text', text: 'plain text' }] },
-    { callId: 'img-fenced', content: [{ type: 'text', text: envelope(fenced) }, image] },
+    { callId: 'img-fenced', path: fenced, content: [{ type: 'text', text: envelope(fenced) }, image] },
     { callId: 'img-screenshot', content: [{ type: 'text', text: '{"windowId":"1"}' }, image] },
   ]
   const text = Object.fromEntries(calls.map(call => [call.callId, call.content[0].text]))
   /** The events of every call, plus a program whose nested read_image looked at the file. */
   const eventsFor = turn => [
-    ...calls.flatMap(({ callId, content, isError = false }) => [
+    ...calls.flatMap(({ callId, path, content, isError = false }) => [
       { type: 'tool/call', data: { turn, step: 1, callId, name: 'read_image', arguments: '{}' } },
-      { type: 'tool/result', data: { turn, step: 1, message: { role: 'tool', toolCallId: callId, isError, content } } },
+      { type: 'tool/result', data: { turn, step: 1, message: { role: 'tool', toolCallId: callId, isError, content }, ...(path === undefined ? {} : { meta: { path } }) } },
     ]),
     { type: 'tool/call', data: { turn, step: 1, callId: 'img-program', name: 'run_code', arguments: '{}' } },
-    { type: 'tool/ptc-dispatch', data: { rootCallId: 'img-program', parentCallId: 'img-program', subCallId: 'img-program:ptc:1', name: 'read_image', arguments: {}, isError: false, content: calls[0].content } },
+    { type: 'tool/ptc-dispatch', data: { rootCallId: 'img-program', parentCallId: 'img-program', subCallId: 'img-program:ptc:1', name: 'read_image', arguments: {}, isError: false, content: calls[0].content, meta: { path: shot } } },
     { type: 'tool/result', data: { turn, step: 1, message: { role: 'tool', toolCallId: 'img-program', isError: false, content: [{ type: 'text', text: 'looked' }] } } },
   ]
   const harness = await boot({ hostCwd: folder })
@@ -4589,6 +4589,15 @@ test('a tool row shows the image its call looked at, live and after reopening', 
     assert.deepEqual(JSON.parse(rows['img-program'].content), { result: 'looked', image_path: shot })
     for (const callId of ['img-failed', 'img-none', 'img-fenced', 'img-screenshot']) assert.equal(rows[callId].content, text[callId])
     assert.equal(rows['img-failed'].is_error, true)
+
+    // A program that printed nothing: the client would show the envelope's keys.
+    harness.host.seed('sess-mock', [
+      { type: 'tool/call', data: { callId: 'silent', name: 'run_code', arguments: '{}' } },
+      { type: 'tool/ptc-dispatch', data: { rootCallId: 'silent', name: 'read_image', isError: false, content: [image], meta: { path: shot } } },
+      { type: 'tool/result', data: { message: { toolCallId: 'silent', isError: false, content: [image] } } },
+    ].map(event => ({ seq: harness.host.nextSeq(), time: Date.now(), ...event })))
+    const silent = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=50&offset=0', { cookie })
+    assert.deepEqual(JSON.parse(silent.json.messages.find(entry => entry.role === 'tool').content), { result: 'shot.png', image_path: shot })
 
     // The reference loads through the route the client uses, and the fenced one would not.
     const download = await fetch(harness.base + '/api/fs/download?path=' + encodeURIComponent(shot) + '&session_id=sess-mock', { headers: { cookie } })
