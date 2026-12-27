@@ -168,6 +168,26 @@ test('a video over the 64 MiB cap is streamed, by range and whole', async () => 
   })
 })
 
+test('the transcript media routes serve ranges and large files too', async () => {
+  await withFolder(async ({ folder, outside, get }) => {
+    const size = 70 * MIB
+    const big = join(folder, 'big.mp4')
+    sparse(big, size)
+    writeFileSync(join(outside, 'secret.mp4'), 'secret')
+    for (const route of ['/api/media', '/api/file/raw']) {
+      const whole = await get(big, {}, route)
+      assert.equal(whole.status, 200, route)
+      let received = 0
+      for await (const chunk of whole.body) received += chunk.length
+      assert.equal(received, size)
+      const tail = await get(big, { range: 'bytes=-4' }, route)
+      assert.equal(tail.status, 206)
+      assert.equal(await tail.text(), 'END!')
+      assert.equal((await get(join(outside, 'secret.mp4'), { range: 'bytes=0-1' }, route)).status, 403)
+    }
+  })
+})
+
 test('a Range header does not open a path the fence refuses', async () => {
   await withFolder(async ({ folder, outside, get, base }) => {
     const range = 'bytes=0-1'

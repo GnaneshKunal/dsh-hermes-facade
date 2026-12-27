@@ -1568,23 +1568,13 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       sendJson(res, reply.status, reply.body)
       return
     }
-    if (method === 'GET' && path === '/api/fs/download') {
+    // Hermex's transcript media and Quick Look fetch /api/media (a Markdown
+    // image's absolute path) and /api/file/raw directly. The façade has both;
+    // here they are the same fenced download as the Files browser's.
+    if (method === 'GET' && ['/api/fs/download', '/api/media', '/api/file/raw'].includes(path)) {
       const reply = await files.download(url, req.headers)
       if (reply.stream !== undefined) { await sendStream(res, reply); return }
       if (reply.bytes === undefined) { sendJson(res, reply.status, reply.body, reply.headers); return }
-      res.writeHead(reply.status, reply.headers)
-      res.end(reply.bytes)
-      return
-    }
-    // Hermex's transcript media and Quick Look fetch these two paths directly
-    // (a Markdown image's absolute path becomes /api/media; Quick Look uses
-    // /api/file/raw). The façade has both, but the Hermes listener did not
-    // proxy them, so an image rendered in a live reply disappeared after the
-    // app resolved it through the second port. Reuse the same fenced download
-    // path as the Files browser.
-    if (method === 'GET' && (path === '/api/media' || path === '/api/file/raw')) {
-      const reply = await files.download(url)
-      if (reply.bytes === undefined) { sendJson(res, reply.status, reply.body); return }
       res.writeHead(reply.status, reply.headers)
       res.end(reply.bytes)
       return

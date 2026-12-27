@@ -224,6 +224,11 @@ export function createFileRoutes({ backend, fence, rootsOf, cwdOf }) {
     if (opened.handle === undefined) return { status: opened.status, body: { detail: opened.detail } }
     const { handle, size } = opened
     const span = range === undefined ? { start: 0, end: size - 1 } : fitRange(range, size)
+    if (range === undefined && size === 0) {
+      // Emptied since it was measured: there is nothing to stream.
+      await handle.close().catch(() => {})
+      return { status: 404, body: { detail: 'File not found' } }
+    }
     if (span === undefined) {
       await handle.close().catch(() => {})
       return {
@@ -249,7 +254,7 @@ export function createFileRoutes({ backend, fence, rootsOf, cwdOf }) {
   /**
    * The file's bytes, for Quick Look, Save to Files and media playback.
    * @param {URL} url request url.
-   * @param {object} [headers] request headers, on a route that serves byte ranges.
+   * @param {object} [headers] request headers; `range` is honoured.
    * @returns {Promise<object>} reply with `bytes`, or `stream` for a range or a large file, when successful.
    */
   async function download(url, headers = {}) {
