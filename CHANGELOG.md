@@ -5,6 +5,14 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Added
+
+- **Large videos play and save (Hermes listener).** `/api/fs/download`, `/api/media` and
+  `/api/file/raw` serve single byte ranges, which Hermex 2.6 uses to stream a video, and
+  stream files over 64 MiB from disk where they answered `413 File too large`. The folder and
+  credential-file checks are the same, and the opened file is checked again before a byte is
+  sent.
+
 ### Fixed
 
 - **Search finds message text again on DSH 0.4.** DSH 0.4 replaced `session/search` with the
