@@ -5,6 +5,8 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
 ### Added
 
 - **Watch, stop and steer subagents (Hermes listener).** While a chat's subagents work, Hermex

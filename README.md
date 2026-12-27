@@ -195,8 +195,7 @@ uses the iPhone's own voice, and "Say a test sentence" shows why.
 
 **Hermes mobile** (Nous Research's own app, beta) works on the same listener: choose Password,
 enter the `:9121` address, any username and the facade password. Replies carry every field
-Hermes sends, which this app requires; subagents, background processes and checkpoints read as
-empty.
+Hermes sends, which this app requires; background processes and checkpoints read as empty.
 
 **Bots** (Redde's and Hermex's Bots screens) are kept by the facade in
 `~/.dsh/hermes-facade/bots.json`: name, personality, description, model, avatar and the apps'
@@ -227,7 +226,7 @@ and add it in Hermex as its own server.
 | live model overlay / providers | full (derived): both read the DSH model catalog; providers is read-only |
 | workspaces | partial: list only; add/remove/rename/reorder refused or 404 |
 | workspace file browser (`/api/list`, `/api/file`) | full: read-only |
-| in-chat Files on the Hermes listener (`/api/fs/*`) | read-only: listing, 512 KiB text preview, binary downloads, fenced to the chat folder |
+| in-chat Files on the Hermes listener (`/api/fs/*`) | read-only: listing, 512 KiB text preview, binary downloads with byte ranges (large videos stream), fenced to the chat folder |
 | in-chat Git on the Hermes listener (`/api/fs/git-root`, `/api/git/*`) | status, changes, diffs, branches, sha; stage/unstage/revert, commit, push and branch switch; every write refuses with 409 while a turn runs; credential files filtered and refused |
 | profiles (DSH has agent presets, not profiles) | partial: one static profile |
 | session rename / branch (fork) | full |
@@ -239,6 +238,9 @@ and add it in Hermex as its own server.
 | Tasks/cron on the Hermes listener (`/api/cron/*`) | full: list/create/edit/pause/resume/trigger/delete, run history; local delivery only, no cost |
 | Memory on the Hermes listener | read/write: the global `$DSH_HOME/AGENTS.md` as MEMORY.md, saved atomically (2 MiB cap); `overwrite=false` is a 409; no USER.md, no soul |
 | Live Working / Needs-you on the Hermes listener | `session.active_list` + `sessions.changed`: starting before a turn goes live, Working while it runs, Needs-you while an approval/clarify is open; idle rows omitted |
+| Subagents on the Hermes listener (`subagent.*`) | the ones working under a chat, with their latest output; interrupt, and steer except one-shot ones |
+| `/btw` side questions on the Hermes listener | DSH 0.4: asked in a side copy of the chat that can only read files and search; `/background` is not implemented |
+| Context breakdown on the Hermes listener | system prompt, tools and conversation; single files are not counted |
 | Goal on the Hermes listener | `/goal` in the slash catalogue and through the host command (`command.dispatch`), a goal snapshot (`session.control.read`) and live `session.control.update`; loop/heartbeat are absent, DSH-only verbs are refused |
 | Dictation on the Hermes listener | `POST /api/audio/transcribe` over DSH `speech/transcribe`: WAV passes through; m4a/mp4/aac is converted to canonical 16 kHz mono WAV (afconvert on macOS, ffmpeg elsewhere); honest 400 when no converter |
 | Spoken replies on the Hermes listener | full: a speech model on any OpenAI-compatible DSH provider, or DSH's own DeepSeek voices, streamed; one voice for every bot; chosen in DSH's Settings → Hermes Facade or with `/voice` |
