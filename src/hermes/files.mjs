@@ -9,21 +9,65 @@
  * the shared path fence has admitted the target.
  *
  * Size limits mirror the host: a text source over 64 MiB is 413, a preview
- * reads only the first 512 KiB (the facade's `max_bytes`), and a download over
- * the same 64 MiB cap is refused instead of buffered whole.
+ * reads only the first 512 KiB (the facade's `max_bytes`). A download up to
+ * the same size goes through the facade, which buffers it; a larger one, or one
+ * byte range of any file, is streamed from disk. Ranges are how Hermex plays a
+ * video without fetching all of it; Save and Share then ask for the whole file.
  *
  * @module dsh-hermes-facade/src/hermes/files
  */
 
-import { stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { constants } from 'node:fs'
+import { open, realpath, stat } from 'node:fs/promises'
+import { extname, join } from 'node:path'
 
 import { HIDDEN_LISTING_NAMES, isSensitivePath } from './fence.mjs'
 
 /** Most text a preview returns, matching the host's 512 KiB cap. */
 const PREVIEW_BYTES = 512 * 1024
-/** Largest source read-text/download accept, matching the host's 64 MiB cap. */
+/** Largest source read-text accepts and download buffers, matching the host's 64 MiB cap. */
 const SOURCE_MAX_BYTES = 64 * 1024 * 1024
+
+/**
+ * MIME types of a streamed file, matching what the facade's /api/file/raw
+ * answers for the same file (`contentTypeFor` in src/host.mjs). That route
+ * reads the whole file, so a stream cannot ask it.
+ */
+const RANGE_TYPES = {
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif',
+  '.webp': 'image/webp', '.svg': 'image/svg+xml', '.pdf': 'application/pdf',
+  '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.json': 'application/json',
+  '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav',
+}
+
+/**
+ * Parse a Range header that names one byte range: `a-b`, `a-` or `-n`.
+ *
+ * Anything else (another unit, several ranges, a reversed range) is undefined,
+ * and the request is then answered as if it had no Range header.
+ * @param {string|undefined} header Range header.
+ * @returns {{first?: number, last?: number}|undefined} bounds; no `first` means the final `last` bytes.
+ */
+export function parseByteRange(header) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(header ?? ''))
+  if (match === null || (match[1] === '' && match[2] === '')) return undefined
+  const first = match[1] === '' ? undefined : Number(match[1])
+  const last = match[2] === '' ? undefined : Number(match[2])
+  if (first !== undefined && last !== undefined && last < first) return undefined
+  return { ...(first === undefined ? {} : { first }), ...(last === undefined ? {} : { last }) }
+}
+
+/**
+ * Fit parsed bounds to a file.
+ * @param {{first?: number, last?: number}} range parsed bounds.
+ * @param {number} size file size.
+ * @returns {{start: number, end: number}|undefined} inclusive offsets, undefined when unsatisfiable.
+ */
+function fitRange(range, size) {
+  const start = range.first ?? Math.max(size - range.last, 0)
+  const end = range.first === undefined ? size - 1 : Math.min(range.last ?? size - 1, size - 1)
+  return start <= end ? { start, end } : undefined
+}
 
 /**
  * Build the Files routes.
@@ -146,17 +190,83 @@ export function createFileRoutes({ backend, fence, rootsOf, cwdOf }) {
   }
 
   /**
+   * Open a fenced path for streaming, and check the opened file.
+   *
+   * The path is named again after the fence admitted it, so it could have been
+   * swapped in between. A link in its last part is refused, and the handle must
+   * still be the file at that real path; from then on only the handle is read.
+   * @param {string} path real path the fence admitted.
+   * @returns {Promise<{handle?: object, size?: number, status?: number, detail?: string}>} open file.
+   */
+  async function openChecked(path) {
+    let handle
+    try {
+      // O_NONBLOCK: a FIFO swapped in must not hang the open.
+      handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      const info = await handle.stat()
+      const named = await stat(path)
+      if (info.isFile() && await realpath(path) === path && named.dev === info.dev && named.ino === info.ino) {
+        return { handle, size: info.size }
+      }
+    } catch { /* gone or unreadable: the same answer as a swapped file */ }
+    await handle?.close().catch(() => {})
+    return { status: 404, detail: 'File not found' }
+  }
+
+  /**
+   * A fenced file, or one byte range of it, streamed from disk.
+   * @param {string} path real path the fence admitted.
+   * @param {{first?: number, last?: number}} [range] parsed bounds; the whole file without them.
+   * @returns {Promise<object>} reply with an open `stream` when successful; the caller must consume or destroy it.
+   */
+  async function downloadStream(path, range) {
+    const opened = await openChecked(path)
+    if (opened.handle === undefined) return { status: opened.status, body: { detail: opened.detail } }
+    const { handle, size } = opened
+    const span = range === undefined ? { start: 0, end: size - 1 } : fitRange(range, size)
+    if (range === undefined && size === 0) {
+      // Emptied since it was measured: there is nothing to stream.
+      await handle.close().catch(() => {})
+      return { status: 404, body: { detail: 'File not found' } }
+    }
+    if (span === undefined) {
+      await handle.close().catch(() => {})
+      return {
+        status: 416,
+        headers: { 'content-range': 'bytes */' + size, 'accept-ranges': 'bytes' },
+        body: { detail: 'Range not satisfiable' },
+      }
+    }
+    return {
+      status: range === undefined ? 200 : 206,
+      headers: {
+        'content-type': RANGE_TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream',
+        'content-length': span.end - span.start + 1,
+        ...(range === undefined ? {} : { 'content-range': 'bytes ' + span.start + '-' + span.end + '/' + size }),
+        'accept-ranges': 'bytes',
+        'cache-control': 'private, max-age=60',
+      },
+      // The stream owns the handle and closes it when it ends or is destroyed.
+      stream: handle.createReadStream(span),
+    }
+  }
+
+  /**
    * The file's bytes, for Quick Look, Save to Files and media playback.
    * @param {URL} url request url.
-   * @returns {Promise<object>} reply with `bytes` when successful.
+   * @param {object} [headers] request headers; `range` is honoured.
+   * @returns {Promise<object>} reply with `bytes`, or `stream` for a range or a large file, when successful.
    */
-  async function download(url) {
+  async function download(url, headers = {}) {
     const sessionId = url.searchParams.get('session_id') ?? ''
     const target = await targetOf(url.searchParams.get('path'), sessionId)
     if (target.path === undefined) return { status: target.status, body: { detail: target.detail } }
     const inspected = await inspect(target.path)
     if (inspected.info === undefined) return { status: inspected.status, body: { detail: inspected.detail } }
-    if (inspected.info.size > SOURCE_MAX_BYTES) return { status: 413, body: { detail: 'File too large' } }
+    // No reply carries a validator, so an If-Range can never match one of ours
+    // and its Range must be ignored.
+    const range = headers['if-range'] === undefined ? parseByteRange(headers.range) : undefined
+    if (range !== undefined || inspected.info.size > SOURCE_MAX_BYTES) return downloadStream(target.path, range)
     const reply = await backend.download('/api/file/raw', {
       query: { path: target.path, ...(sessionId.length > 0 ? { session_id: sessionId } : {}) },
     })

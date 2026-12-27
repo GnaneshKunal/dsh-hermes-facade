@@ -2215,13 +2215,10 @@ test('the Files guard refuses credentials, caps large sources and resolves relat
       assert.equal(dirDownload.status, 400)
       assert.equal(dirDownload.json.detail, 'Path points to a directory')
 
-      // The 64 MiB source cap, on both routes, before anything is buffered.
+      // The 64 MiB source cap; a download over it is streamed (hermes-range.test.mjs).
       const hugeRead = await api(harness.base, '/api/fs/read-text?path=' + enc(huge), { cookie })
       assert.equal(hugeRead.status, 413)
       assert.equal(hugeRead.json.detail, 'File too large')
-      const hugeDownload = await api(harness.base, '/api/fs/download?path=' + enc(huge), { cookie })
-      assert.equal(hugeDownload.status, 413)
-      assert.equal(hugeDownload.json.detail, 'File too large')
 
       // A relative MEDIA path resolves against the session, then the fence admits it.
       const media = await fetch(harness.base + '/api/fs/download?path=' + enc('media/clip.png') + '&session_id=' + enc(draftId), { headers: { cookie } })
