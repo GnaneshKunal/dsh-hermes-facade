@@ -21,10 +21,12 @@
  *   and slots in the prompt only if exactly one unseen user row is there
  *   (`ChatViewModel.swift:7661-7666`). So `message.start` is published only
  *   once DSH has appended the turn's `user/message`, which `session/follow`
- *   delivers after the event is in the log. A turn with no user message (a
- *   goal round, a scheduled task) is announced on its first output instead,
- *   and the client shows no prompt, which is the truth. No prompt text is ever
- *   put in a frame.
+ *   delivers after the event is in the log. No prompt text is ever put in a
+ *   frame.
+ * - A turn nobody prompted (a goal round, a subagent reporting back) gets no
+ *   `message.start`: the client would take the phone's own last message for
+ *   the prompt and show it a second time. It is announced on its first output,
+ *   which opens a turn on the client by itself (`ensureTurn`).
  * - `message.delta`, `reasoning.delta`, `tool.start` and `tool.complete` stream
  *   the reply exactly as for the phone's own turn, and `message.complete`'s
  *   `text` is what was streamed, so `hermesTurnDidComplete`
@@ -233,6 +235,7 @@ export function createForeignTurns({
       startedAt: secondsOf(time),
       ids,
       announced: false,
+      prompted: false,
       info: undefined,
       text: '',
       toolNames: new Map(),
@@ -251,7 +254,7 @@ export function createForeignTurns({
   }
 
   /**
-   * Show the phone a foreign turn: running info, then `message.start`.
+   * Show the phone a foreign turn: running info, then `message.start` if someone prompted it.
    *
    * `turn_id` makes the client wait for `session.info {running: false}` as well
    * as `message.complete` (`HermesChatTurnCoordinator.swift:995`). `session.info`
@@ -272,7 +275,7 @@ export function createForeignTurns({
       // phone that reconnects mid-turn replays it without a hole.
       hub.beginTurn?.(id)
       hub.publish('session.info', { ...turn.info, session_id: id, running: true, turn_started_at: turn.startedAt }, id)
-      hub.publish('message.start', { role: 'assistant', turn_id: turnId }, id)
+      if (turn.prompted) hub.publish('message.start', { role: 'assistant', turn_id: turnId }, id)
     }
     turn.info = withoutApprovals(turn.info)
     publishSessionsChanged(hub)
@@ -403,10 +406,16 @@ export function createForeignTurns({
         return
       }
       case 'user/message': {
+        // DSH logs what it injects (a subagent's report, the time) as a user
+        // message too; only kind "user" or none is somebody's prompt.
+        if (!['user', undefined].includes(raw.data?.source?.kind)) return
         // The prompt is now in the log, so the client's one transcript read at
         // message.start finds it.
         const turn = follower.turn
-        if (turn !== null) await announce(follower, turn)
+        if (turn !== null) {
+          turn.prompted = true
+          await announce(follower, turn)
+        }
         return
       }
       case 'tool/call': {
