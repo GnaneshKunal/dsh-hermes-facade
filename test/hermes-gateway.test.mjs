@@ -4734,19 +4734,34 @@ test('a foreign turn ends with the outcome DSH gives it', async () => {
       assert.match(failed.params.payload.text, /provider down/)
       assert.equal(eventsOf(socket, 'session.info').filter(frame => frame.params.payload.running === false).length, 2)
 
-      // A turn with no prompt (a goal round, a subagent reporting back) starts
-      // on its first output, and without message.start: on that frame the client
-      // would show the last message again as this turn's prompt.
+      // A turn with no prompt (a subagent reporting back) shows as running, but
+      // without message.start: on that frame the client would show the last
+      // message again as this turn's prompt.
       const unprompted = otherClientTurn(harness.host, 'sess-mock', { turn: 3, prompt: null })
       unprompted.start()
-      harness.host.pushFrame('sess-mock', { type: 'event', event: { type: 'user/message', seq: harness.host.nextSeq(), time: Date.now(), data: { content: [{ type: 'text', text: 'agent-1 finished' }], source: { kind: 'subagent-report' } } } })
+      harness.host.pushFrame('sess-mock', { type: 'event', event: { type: 'user/message', seq: harness.host.nextSeq(), time: Date.now(), data: { content: [{ type: 'text', text: 'agent-1 finished' }], source: { kind: 'subagent-settled' } } } })
       await new Promise(resolve => setTimeout(resolve, 50))
-      assert.equal(eventsOf(socket, 'message.start').length, 2, 'nothing is shown before the turn has output')
+      assert.equal(eventsOf(socket, 'message.start').length, 2, 'no prompt is announced')
+      assert.ok((await socket.call('session.active_list', {})).result.sessions.some(row => JSON.stringify(row).includes('sess-mock')), 'it can be stopped')
+      assert.equal(eventsOf(socket, 'session.info').filter(frame => frame.params.payload.running === true).length, 3, 'it shows as running at once')
       unprompted.text('round two')
       unprompted.end()
       await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.text === 'round two')
       assert.equal(eventsOf(socket, 'message.start').length, 2)
-      assert.equal(eventsOf(socket, 'session.info').filter(frame => frame.params.payload.running === true).length, 3)
+
+      // It fails before any output: still told. A prompt after the injected
+      // message is a prompt; one after the first output steers that turn.
+      const injected = () => harness.host.pushFrame('sess-mock', { type: 'event', event: { type: 'user/message', seq: harness.host.nextSeq(), time: Date.now(), data: { content: [{ type: 'text', text: 'now' }], source: { kind: 'subagent-settled' } } } })
+      const prompt = () => harness.host.pushFrame('sess-mock', { type: 'event', event: { type: 'user/message', seq: harness.host.nextSeq(), time: Date.now(), data: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } } })
+      const silent = otherClientTurn(harness.host, 'sess-mock', { turn: 4, prompt: null })
+      silent.start(); injected()
+      silent.end({ kind: 'error', error: { message: 'no quota', code: 'UNKNOWN' } })
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && /no quota/.test(frame.params.payload?.text ?? ''))
+      assert.equal(eventsOf(socket, 'message.start').length, 2)
+      const both = otherClientTurn(harness.host, 'sess-mock', { turn: 5, prompt: null })
+      both.start(); injected(); prompt(); both.text('five'); prompt(); both.end()
+      await socket.waitFor(frame => frame.params?.type === 'message.complete' && frame.params.payload?.text === 'five')
+      assert.equal(eventsOf(socket, 'message.start').length, 3)
     } finally {
       socket.ws.close()
     }
