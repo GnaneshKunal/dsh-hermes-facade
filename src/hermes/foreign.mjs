@@ -53,7 +53,7 @@
  */
 
 import { withoutApprovals } from './approvals.mjs'
-import { normaliseEvent } from '../map.mjs'
+import { normaliseEvent, toolImageOf } from '../map.mjs'
 import { publishSessionsChanged } from './events.mjs'
 import { usageOf } from './shapes.mjs'
 
@@ -142,6 +142,8 @@ export function openTurnOf(snapshot) {
  * @param {object} options.sessions draft map (`resolve`, `isDraft`).
  * @param {(backendId: string) => Promise<object>} options.infoOf session.info fields without `running`.
  * @param {number} [options.maxPerConnection] sessions one socket keeps followed.
+ * @param {(path: string) => Promise<string|undefined>} [options.loadableImage] the
+ *   path when the app may download it, for a tool row's `image_path`.
  * @param {object} [options.logger] logger.
  * @returns {object} follower set.
  */
@@ -152,6 +154,7 @@ export function createForeignTurns({
   sessions,
   infoOf,
   maxPerConnection = DEFAULT_PER_CONNECTION,
+  loadableImage = async () => undefined,
   logger = console,
 }) {
   /** connection -> client ids it opened, oldest first. */
@@ -233,6 +236,7 @@ export function createForeignTurns({
       info: undefined,
       text: '',
       toolNames: new Map(),
+      toolImages: new Map(),
     }
     return follower.turn
   }
@@ -422,12 +426,20 @@ export function createForeignTurns({
         await announce(follower, turn)
         const event = normaliseEvent(raw)
         const toolId = String(event.data.callId ?? '')
+        const path = toolImageOf(raw, turn.toolImages)
+        const image = path === undefined ? undefined : await loadableImage(path)
         publish(turn, 'tool.complete', {
           name: turn.toolNames.get(toolId) ?? '',
           ...(toolId.length > 0 ? { tool_id: toolId } : {}),
           result: String(event.data.preview ?? ''),
           ...(event.data.isError === true ? { is_error: true } : {}),
+          ...(image === undefined ? {} : { image_path: image }),
         })
+        return
+      }
+      case 'tool/ptc-dispatch': {
+        // Only remembered: the image belongs to the program's own row.
+        if (follower.turn !== null) toolImageOf(raw, follower.turn.toolImages)
         return
       }
       case 'assistant/message': {

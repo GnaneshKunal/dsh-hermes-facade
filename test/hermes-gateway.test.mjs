@@ -4489,6 +4489,126 @@ test('an open chat shows a turn another client started and ends it when DSH does
   }
 })
 
+test('a tool row shows the image its call looked at, live and after reopening', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'hermes-tool-image-'))
+  const outside = mkdtempSync(join(tmpdir(), 'hermes-tool-outside-'))
+  const shot = join(folder, 'shot.png')
+  const fenced = join(outside, 'shot.png')
+  const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01])
+  writeFileSync(shot, bytes)
+  writeFileSync(fenced, bytes)
+  const envelope = path => '<path>' + path + '</path>\n<type>image</type>'
+  const image = { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', bytes: 6, width: 1, height: 1 } }
+  const calls = [
+    { callId: 'img-ok', path: shot, content: [{ type: 'text', text: envelope(shot) }, image] },
+    { callId: 'img-failed', path: shot, isError: true, content: [{ type: 'text', text: envelope(shot) }, image] },
+    { callId: 'img-none', content: [{ type: 'text', text: 'plain text' }] },
+    { callId: 'img-fenced', path: fenced, content: [{ type: 'text', text: envelope(fenced) }, image] },
+    { callId: 'img-screenshot', content: [{ type: 'text', text: '{"windowId":"1"}' }, image] },
+  ]
+  const text = Object.fromEntries(calls.map(call => [call.callId, call.content[0].text]))
+  /** The events of every call, plus a program whose nested read_image looked at the file. */
+  const eventsFor = turn => [
+    ...calls.flatMap(({ callId, path, content, isError = false }) => [
+      { type: 'tool/call', data: { turn, step: 1, callId, name: 'read_image', arguments: '{}' } },
+      { type: 'tool/result', data: { turn, step: 1, message: { role: 'tool', toolCallId: callId, isError, content }, ...(path === undefined ? {} : { meta: { path } }) } },
+    ]),
+    { type: 'tool/call', data: { turn, step: 1, callId: 'img-program', name: 'run_code', arguments: '{}' } },
+    { type: 'tool/ptc-dispatch', data: { rootCallId: 'img-program', parentCallId: 'img-program', subCallId: 'img-program:ptc:1', name: 'read_image', arguments: {}, isError: false, content: calls[0].content, meta: { path: shot } } },
+    { type: 'tool/result', data: { turn, step: 1, message: { role: 'tool', toolCallId: 'img-program', isError: false, content: [{ type: 'text', text: 'looked' }] } } },
+  ]
+  const harness = await boot({ hostCwd: folder })
+  /** Assert the six tool.complete payloads one socket saw. */
+  const assertLive = socket => {
+    const done = eventsOf(socket, 'tool.complete', 'sess-mock').map(frame => frame.params.payload)
+    assert.deepEqual(done, [
+      { name: 'read_image', tool_id: 'img-ok', result: text['img-ok'], image_path: shot },
+      { name: 'read_image', tool_id: 'img-failed', result: text['img-failed'], is_error: true },
+      { name: 'read_image', tool_id: 'img-none', result: 'plain text' },
+      { name: 'read_image', tool_id: 'img-fenced', result: text['img-fenced'] },
+      { name: 'read_image', tool_id: 'img-screenshot', result: text['img-screenshot'] },
+      { name: 'run_code', tool_id: 'img-program', result: 'looked', image_path: shot },
+    ])
+  }
+  const programDone = frame => frame.params?.type === 'tool.complete' && frame.params.payload?.tool_id === 'img-program'
+  try {
+    const cookie = await signIn(harness.base, harness.password)
+    const push = event => harness.host.pushFrame('sess-mock', { type: 'event', event: { seq: harness.host.nextSeq(), time: Date.now(), ...event } })
+
+    // A turn another client started.
+    const watcher = await openSocket(harness.base, cookie)
+    try {
+      await watcher.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await watcher.call('session.resume', { session_id: 'sess-mock' })
+      await waitUntil(() => harness.host.followers('sess-mock') === 1, 'the open chat is followed')
+      push({ type: 'turn/start', data: { turn: 7 } })
+      for (const event of eventsFor(7)) push(event)
+      push({ type: 'turn/end', data: { turn: 7, reason: { kind: 'completed' } } })
+      await watcher.waitFor(programDone)
+      await watcher.waitFor(frame => frame.params?.type === 'message.complete')
+      assertLive(watcher)
+    } finally {
+      watcher.ws.close()
+    }
+    await waitUntil(() => harness.host.followers('sess-mock') === 0, 'a closed socket stops following')
+
+    // A turn the phone started.
+    harness.host.setTurnDelay(3000)
+    const socket = await openSocket(harness.base, cookie)
+    try {
+      await socket.waitFor(frame => frame.params?.type === 'gateway.ready')
+      await socket.call('prompt.submit', { session_id: 'sess-mock', text: 'look at it' })
+      const queue = harness.host.follow('sess-mock')
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        queue.push({ type: 'event', event: { type: 'session/title', seq: 1, time: Date.now(), data: { title: 'Image probe' } } })
+        if (socket.frames.some(frame => frame.params?.type === 'session.title')) break
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      eventsFor(1).forEach((event, index) => queue.push({ type: 'event', event: { seq: index + 2, time: Date.now(), ...event } }))
+      await socket.waitFor(programDone)
+      assertLive(socket)
+      assert.equal(JSON.stringify(socket.frames).includes('base64'), false)
+
+      // A cold open mid-turn finds the row in the event ring, with its image.
+      const cold = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=50&offset=0', { cookie })
+      const row = cold.json.messages.find(entry => entry.tool_call_id === 'img-ok')
+      assert.deepEqual(JSON.parse(row.content), { result: text['img-ok'], image_path: shot })
+      await socket.waitFor(frame => frame.params?.type === 'message.complete', 10000)
+    } finally {
+      socket.ws.close()
+    }
+
+    // The reopened chat: the client reads `image_path` from a JSON result.
+    harness.host.seed('sess-mock', eventsFor(1).map(event => ({ seq: harness.host.nextSeq(), time: Date.now(), ...event })))
+    const page = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=50&offset=0', { cookie })
+    const rows = Object.fromEntries(page.json.messages.filter(entry => entry.role === 'tool').map(entry => [entry.tool_call_id, entry]))
+    assert.deepEqual(JSON.parse(rows['img-ok'].content), { result: text['img-ok'], image_path: shot })
+    assert.deepEqual(JSON.parse(rows['img-program'].content), { result: 'looked', image_path: shot })
+    for (const callId of ['img-failed', 'img-none', 'img-fenced', 'img-screenshot']) assert.equal(rows[callId].content, text[callId])
+    assert.equal(rows['img-failed'].is_error, true)
+
+    // A program that printed nothing: the client would show the envelope's keys.
+    harness.host.seed('sess-mock', [
+      { type: 'tool/call', data: { callId: 'silent', name: 'run_code', arguments: '{}' } },
+      { type: 'tool/ptc-dispatch', data: { rootCallId: 'silent', name: 'read_image', isError: false, content: [image], meta: { path: shot } } },
+      { type: 'tool/result', data: { message: { toolCallId: 'silent', isError: false, content: [image] } } },
+    ].map(event => ({ seq: harness.host.nextSeq(), time: Date.now(), ...event })))
+    const silent = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=50&offset=0', { cookie })
+    assert.deepEqual(JSON.parse(silent.json.messages.find(entry => entry.tool_call_id === 'silent').content), { result: 'shot.png', image_path: shot })
+
+    // The reference loads through the route the client uses, and the fenced one would not.
+    const download = await fetch(harness.base + '/api/fs/download?path=' + encodeURIComponent(shot) + '&session_id=sess-mock', { headers: { cookie } })
+    assert.equal(download.status, 200)
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes)
+    assert.equal((await api(harness.base, '/api/fs/download?path=' + encodeURIComponent(fenced), { cookie })).status, 403)
+  } finally {
+    await harness.gateway.close()
+    await harness.facade.close()
+    rmSync(folder, { recursive: true, force: true })
+    rmSync(outside, { recursive: true, force: true })
+  }
+})
+
 test('a session no socket has open is not followed', async () => {
   const harness = await boot()
   try {

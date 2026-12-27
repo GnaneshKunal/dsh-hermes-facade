@@ -599,6 +599,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     externalBusy: id => foreign?.isActive(id) === true,
     aliasesOf,
     interactionTimeoutMs: config.interactionTimeoutMs,
+    loadableImage,
     logger,
   })
   // A prompt sent from the DSH web UI, the CLI or another phone runs on the
@@ -610,6 +611,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       runner,
       sessions,
       infoOf: backendId => infoPayload(backend, backendId, host, fast),
+      loadableImage,
       logger,
     })
     : undefined
@@ -685,6 +687,23 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       join(homedir(), '.gnupg'),
     ],
   })
+
+  /**
+   * A tool row's image path when `/api/fs/download` would serve it, so the app
+   * never draws an image it cannot load.
+   * @param {string} path absolute path.
+   * @param {Promise<string[]>} [roots] directories a client may read.
+   * @returns {Promise<string|undefined>} the path, or undefined when it is missing or fenced off.
+   */
+  async function loadableImage(path, roots = fileRoots()) {
+    try {
+      const verdict = await fence.check(path, await roots)
+      return verdict.ok === true ? path : undefined
+    } catch {
+      // A turn must not end because its picture could not be checked.
+      return undefined
+    }
+  }
 
   /**
    * A session's working folder, for resolving a relative MEDIA path before the
@@ -959,6 +978,22 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     // call id the assistant row declared.
     const persistedCalls = Array.isArray(reply.json?.session?.tool_calls) ? reply.json.session.tool_calls : []
     const persistedIndex = new Map(persistedCalls.map((entry, index) => [String(entry?.tid ?? ''), index]))
+    let imageRoots
+    /**
+     * A tool row's content. The client decodes no `image_path` on a stored row;
+     * it looks for one inside a JSON result (ToolCallImage.swift), and still
+     * shows `result` as the row's text (ToolCallDisplayFormatter.swift).
+     * @param {string} text result text.
+     * @param {string|undefined} image image path.
+     * @returns {Promise<string>} content.
+     */
+    const toolContent = async (text, image) => {
+      if (image === undefined) return text
+      imageRoots ??= fileRoots()
+      const path = await loadableImage(image, imageRoots)
+      // Without any text the client would print the envelope's keys instead.
+      return path === undefined ? text : JSON.stringify({ result: text.trim().length > 0 ? text : basename(path), image_path: path })
+    }
     // Build the complete display-row list first: real transcript rows plus one
     // tool row after each assistant call. Hermex pages by *display rows*, not
     // by real messages, so slicing real messages first and appending tools
@@ -984,7 +1019,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         }
         display.push({
           role: 'tool',
-          content: String(persisted?.snippet ?? ''),
+          content: await toolContent(String(persisted?.snippet ?? ''), persisted?.image_path),
           id: rowId,
           row_id: rowId,
           timestamp: message.timestamp,
@@ -1016,6 +1051,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
           const entry = live.get(callId) ?? { name: '', content: '', isError: false }
           entry.content = String(payload.result ?? '')
           entry.isError = payload.is_error === true
+          entry.image = payload.image_path
           live.set(callId, entry)
         }
       }
@@ -1027,7 +1063,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         }
         display.push({
           role: 'tool',
-          content: entry.content,
+          content: await toolContent(entry.content, entry.image),
           id: rowId + 4_000_000,
           row_id: rowId + 4_000_000,
           timestamp: 0,
