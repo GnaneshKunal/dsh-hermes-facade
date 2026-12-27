@@ -1602,3 +1602,67 @@ test('speechProviders lists the OpenAI-compatible providers with an address', as
     { id: 'local', name: 'My server', baseUrl: 'http://127.0.0.1:2/v1' },
   ])
 })
+
+/**
+ * A host over a gateway whose search and fork answers the test chooses.
+ * @param {{invoke?: Function, stream?: Function}} gateway fake gateway parts.
+ * @returns {object} host adapter.
+ */
+function hostOver({ invoke = async () => ({}), stream = async () => (async function* none() {})() }) {
+  return createDshHost({
+    ctx: { typertGateway: { invoke, stream }, connection: { createPeer: () => ({}) }, on: () => () => {} },
+    logger: { info() {}, warn() {} },
+  })
+}
+
+test('content search reads the DSH 0.4 stream, archived chats included', async () => {
+  let asked
+  const host = hostOver({
+    async stream(request) {
+      asked = request
+      return (async function* frames() {
+        yield { type: 'matches', items: [{ sessionId: 'a', snippet: 'one' }] }
+        yield { type: 'matches', items: [{ sessionId: 'b', snippet: 'two' }, { snippet: 'no id' }] }
+        yield { type: 'done', hasMore: true, available: true, complete: true }
+      })()
+    },
+  })
+  assert.deepEqual(await host.searchSessions('x'), {
+    items: [{ sessionId: 'a', snippet: 'one' }, { sessionId: 'b', snippet: 'two' }], hasMore: true,
+  })
+  assert.equal(asked.method, 'searchStream')
+  assert.deepEqual(asked.args, { request: { query: 'x', archived: 'include' } })
+})
+
+test('content search asks an older DSH the old way, and reports the current error when both fail', async () => {
+  const stream = async () => { throw new Error('no searchStream') }
+  const old = hostOver({ stream, invoke: async () => ({ items: [{ sessionId: 'a', snippet: 's' }], hasMore: false }) })
+  assert.deepEqual(await old.searchSessions('x'), { items: [{ sessionId: 'a', snippet: 's' }], hasMore: false })
+  const broken = hostOver({ stream, invoke: async () => { throw new Error('no search') } })
+  await assert.rejects(broken.searchSessions('x'), /no searchStream/)
+})
+
+test('a content search that breaks midway is an error, not a short answer', async () => {
+  const host = hostOver({ stream: async () => (async function* frames() {
+    yield { type: 'matches', items: [{ sessionId: 'a', snippet: 's' }] }
+    throw new Error('index closed')
+  })() })
+  await assert.rejects(host.searchSessions('x'), /index closed/)
+})
+
+test('a branch sends the cut, and falls back to the message when the turn end is not stored', async () => {
+  const sent = []
+  const host = hostOver({
+    async invoke({ args }) {
+      sent.push(args.request)
+      if (args.request.atSeq === 10) throw Object.assign(new Error('not stored'), { code: 'session/fork-unavailable' })
+      return { sessionId: 'child' }
+    },
+  })
+  assert.equal((await host.forkSession({ sessionId: 's', atSeq: 10, messageSeq: 8 })).sessionId, 'child')
+  assert.deepEqual(sent, [{ sessionId: 's', atSeq: 10 }, { sessionId: 's', atSeq: 8 }])
+  sent.length = 0
+  await host.forkSession({ sessionId: 's' })
+  assert.deepEqual(sent, [{ sessionId: 's' }])
+  await assert.rejects(host.forkSession({ sessionId: 's', atSeq: 10, messageSeq: 10 }), /not stored/)
+})

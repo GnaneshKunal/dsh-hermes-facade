@@ -5065,6 +5065,27 @@ test('an unreadable permission is shown as unknown, never as Manual', async () =
   })
 })
 
+test('a branch from a message cuts there, counting as the Hermes app does', async () => {
+  await withChat(async ({ harness, socket }) => {
+    const forks = []
+    const { forkSession } = harness.host
+    harness.host.forkSession = input => { forks.push(input); return forkSession.call(harness.host, input) }
+    const content = text => [{ type: 'text', text }]
+    harness.host.seed('sess-branch', [
+      { type: 'user/message', seq: 0, time: 1, data: { content: content('hi') } },
+      { type: 'assistant/message', seq: 1, time: 2, data: { message: { content: [{ type: 'tool-call', id: 'c', name: 'read', arguments: '{}' }] } } },
+      { type: 'assistant/message', seq: 2, time: 3, data: { message: { content: content('hello') } } },
+      { type: 'user/message', seq: 3, time: 4, data: { content: content('more') } },
+    ])
+    const branch = await socket.call('session.branch', { session_id: 'sess-branch', count: 2 })
+    assert.equal(typeof branch.result.stored_session_id, 'string')
+    assert.deepEqual(forks, [{ sessionId: 'sess-branch', atSeq: 2, messageSeq: 2 }])
+    const gone = await socket.call('session.branch', { session_id: 'sess-branch', count: 9 })
+    assert.match(gone.error.message, /no longer in this chat/)
+    assert.equal(forks.length, 1)
+  })
+})
+
 test('a branch of a Full access chat reports Full access', async () => {
   await withChat(async ({ socket, set }) => {
     await set('sess-mock', 'yolo', 'on')

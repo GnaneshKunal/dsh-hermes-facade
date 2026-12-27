@@ -18,7 +18,7 @@ Two constraints shape everything below:
 - **The app hides what the host cannot do.** `-32601` for a method, 404 for a route, and the matching control
   disappears. That makes honest refusal the cheapest correct behaviour — and makes a *partial* screen the most
   user-hostile outcome.
-- **Only DSH primitives count.** `session/*`, `workspaceFiles/*`, `session/search`, `schedule/*`, `skills/list`,
+- **Only DSH primitives count.** `session/*`, `workspaceFiles/*`, `session/searchStream`, `schedule/*`, `skills/list`,
   `agentPresets/*`, `pluginManager/*`, `speech/transcribe`, the `contextUsage`/`tokenUsage`/`goal` projections and
   the approval/question waterfalls are real. Kanban, git writes, usage rollups, TTS and transcript import are not.
 
@@ -175,7 +175,7 @@ commit context.
 **Session search (both listeners).** `GET /api/sessions/search` now backs the list's search field on `:9120` and
 `:9121`. One facade reply carries both shapes: `results` (the Hermes host rows: `session_id`, `id`,
 `lineage_root`, title, recency, model and `match_type`; `snippet`/`role` are null) and `sessions` (the webui rows
-with `match_preview`/`match_type`). Matching runs id first, then DSH's message-content search (`session/search`, a
+with `match_preview`/`match_type`). Matching runs id first, then DSH's message-content search (`session/searchStream`, a
 literal FTS read that never resumes an agent), then a title supplement; each row carries the session
 summary; the webui rows also carry `match_preview`, while the host rows carry no excerpt because DSH's search API
 exposes no author and Hermex drops a snippet without a role. One row per session, capped by `limit` (1–100); DSH
