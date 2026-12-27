@@ -4905,7 +4905,7 @@ async function withChat(body) {
     // Reads the mock's state even while a test makes the projection fail.
     host.actual = host.sessionPermission
     try {
-      await body({ harness, host, socket, set, shown, newChat, prompt })
+      await body({ harness, host, socket, cookie, set, shown, newChat, prompt })
     } finally {
       socket.ws.close()
     }
@@ -5164,6 +5164,29 @@ test('a branch from a message cuts there, counting as the Hermes app does', asyn
     const gone = await socket.call('session.branch', { session_id: 'sess-branch', count: 9 })
     assert.match(gone.error.message, /no longer in this chat/)
     assert.equal(forks.length, 1)
+  })
+})
+
+test('a branch in a chat longer than one page cuts at the message the app counted to', async () => {
+  await withChat(async ({ harness, socket, cookie }) => {
+    const forks = []
+    const { forkSession } = harness.host
+    harness.host.forkSession = input => { forks.push(input); return forkSession.call(harness.host, input) }
+    const content = text => [{ type: 'text', text }]
+    harness.host.seed('sess-long', Array.from({ length: 600 }, (_, seq) => (seq % 2 === 0
+      ? { type: 'user/message', seq, time: seq + 1, data: { content: content('q' + seq) } }
+      : { type: 'assistant/message', seq, time: seq + 1, data: { message: { content: content('a' + seq) } } })))
+    // The app loads every older page, then counts from the first message it has.
+    const rows = []
+    for (;;) {
+      const page = (await api(harness.base, '/api/sessions/sess-long/messages?order=latest&limit=500&offset=' + rows.length, { cookie })).json
+      rows.unshift(...page.messages)
+      if (page.messages.length < 500) break
+    }
+    const wanted = rows.findIndex(row => row.content === 'a401')
+    await socket.call('session.branch', { session_id: 'sess-long', count: wanted + 1 })
+    assert.equal(forks[0].atSeq, 401)
+    assert.equal(rows[0].content, 'q0')
   })
 })
 

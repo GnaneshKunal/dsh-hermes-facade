@@ -170,12 +170,13 @@ export function summaryOf(item, workspace, state = {}) {
  * @param {number} [options.limit] client page size for older pages.
  * @param {number} [options.before] msg_before cursor (index of the current first message).
  * @param {number} [options.initial] size of the first page when no cursor is sent.
+ * @param {number} [options.max] largest page.
  * @returns {{messages: Array<object>, offset: number, truncated: boolean, total: number}} page.
  */
-export function pageMessages(messages, { limit = 50, before, initial = 200 } = {}) {
+export function pageMessages(messages, { limit = 50, before, initial = 200, max = 500 } = {}) {
   const windowMessages = Array.isArray(messages) ? messages : []
   const total = windowMessages.length
-  const pageSize = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50
+  const pageSize = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, max) : 50
 
   if (Number.isSafeInteger(before) && before > 0) {
     const end = Math.min(before, total)
