@@ -80,8 +80,8 @@ Effort: **S** = one route/method over an existing facade primitive; **M** = new 
 | 10 | Usage / Insights | token and session usage | `/api/analytics/{usage,models}`, `insights.get` | a facade ledger over the session projections, plus `dsh-cost-meter` cost when installed | M/L | done (tokens + cost) |
 | 11 | Attachments | send a photo or a file | `POST /api/chat/image-upload`, `file.attach` | native `session/prompt` image parts + a facade uploads staging root; the app's vision reference stays in the transcript text; documents stay path-based | M | done (v1.12) |
 | 12 | Goal / loop / heartbeat | the goal menu | `command.dispatch` (`/goal`), `session.control.read` | DSH's real goal domain + `/goal` command; no loop/heartbeat | M/L | partial: goal works; loop/heartbeat absent |
-| 13 | `/btw`, `/background` | side questions and background runs | `prompt.btw`, `prompt.background` | no DSH primitive | L | later |
-| 14 | Delegated work | follow a subagent | `subagent.list/tail/interrupt` | DSH subagent sessions exist, their events do not | L | later |
+| 13 | `/btw`, `/background` | side questions and background runs | `prompt.btw`, `prompt.background` | `/btw`: a `side` fork (DSH 0.4) | L | `/btw` done; `/background` later |
+| 14 | Delegated work | follow, stop and steer a subagent | `subagent.*` | `ctx.subagents`, `agent/status` | L | done |
 | 15 | Bots | create/configure a bot (a Profile) | `profiles.create/configure/set_asset`, bot chat `session.list {include_hidden,title}` | `agentPresets/*` read-only; create needs a facade store + soul injection | L | later |
 | 16 | Dictation | host STT | `POST /api/audio/transcribe` | `speech/transcribe`; m4a converted to canonical WAV with afconvert/ffmpeg | M | done (TTS came later, over OpenRouter) |
 

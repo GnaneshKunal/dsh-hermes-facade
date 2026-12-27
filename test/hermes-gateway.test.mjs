@@ -5267,6 +5267,74 @@ test('a deleted chat is not followed again', async () => {
   })
 })
 
+test('a side question answers beside the chat, and a failure is its answer', async () => {
+  await withChat(async ({ host, socket, newChat }) => {
+    const answerTo = async task => {
+      await waitUntil(() => eventsOf(socket, 'btw.complete', 'sess-mock').some(frame => frame.params.payload.task_id === task), 'no answer came')
+      return eventsOf(socket, 'btw.complete', 'sess-mock').find(frame => frame.params.payload.task_id === task).params.payload.text
+    }
+    await socket.call('session.resume', { session_id: 'sess-mock' })
+    const asked = (await socket.call('prompt.btw', { session_id: 'sess-mock', text: ' why? ' })).result
+    assert.equal(await answerTo(asked.task_id), 'Mock answer to: why?')
+    host.askAside = async () => { throw new Error('The side question took too long.') }
+    const slow = (await socket.call('prompt.btw', { session_id: 'sess-mock', text: 'why?' })).result
+    assert.equal(await answerTo(slow.task_id), 'The side question took too long.')
+    assert.equal(eventsOf(socket, 'message.start', 'sess-mock').length, 0, 'the chat itself ran nothing')
+
+    host.openAside = async () => { throw new Error('Side questions need DSH 0.4 or newer.') }
+    assert.match((await socket.call('prompt.btw', { session_id: 'sess-mock', text: 'why?' })).error.message, /DSH 0\.4/)
+    assert.match((await socket.call('prompt.btw', { session_id: await newChat(), text: 'why?' })).error.message, /Send this chat a message/)
+    assert.equal((await socket.call('prompt.btw', { session_id: 'sess-mock', text: ' ' })).error.code, -32602)
+  })
+})
+
+test('subagents are listed, read, stopped and steered, and only from their own chat', async () => {
+  await withChat(async ({ host, socket }) => {
+    const sent = []
+    host.interruptSubagent = async id => { sent.push(['stop', id]) }
+    host.steerSubagent = async (id, text) => {
+      if (id === 'once') throw new Error('one-shot')
+      sent.push(['steer', id, text])
+    }
+    host.workers.set('sess-mock', [
+      { id: 'w1', parentId: 'sess-mock', depth: 1, label: 'Count', mode: 'continuable', createdAt: 1_800_000_000_500 },
+      { id: 'once', parentId: 'w1', depth: 2, label: 'Look', mode: 'one-shot', createdAt: 1_800_000_001_000 },
+    ])
+    host.workers.set('sess-other', [{ id: 'theirs', parentId: 'sess-other', depth: 1, label: 'x', mode: 'continuable', createdAt: 1 }])
+    const call = async (method, params) => (await socket.call(method, { session_id: 'sess-mock', ...params })).result
+    assert.deepEqual((await call('subagent.list')).subagents, [
+      { subagent_id: 'w1', parent_id: null, depth: 0, goal: 'Count', started_at: 1_800_000_000.5, status: 'running' },
+      { subagent_id: 'once', parent_id: 'w1', depth: 1, goal: 'Look', started_at: 1_800_000_001, status: 'running' },
+    ])
+    assert.deepEqual(await call('subagent.tail', { subagent_id: 'w1' }), { subagent_id: 'w1', available: true, text: 'counting', truncated: false })
+    host.subagentTail = async () => 'a'.repeat(20_000) + 'z'
+    const long = await call('subagent.tail', { subagent_id: 'w1' })
+    assert.deepEqual([long.text.length, long.text.at(-1), long.truncated], [16_000, 'z', true])
+    assert.deepEqual(await call('subagent.interrupt', { subagent_id: 'w1' }), { subagent_id: 'w1', found: true })
+    assert.deepEqual(await call('subagent.steer', { subagent_id: 'w1', text: 'left' }), { subagent_id: 'w1', status: 'queued' })
+    assert.equal((await call('subagent.steer', { subagent_id: 'once', text: 'left' })).status, 'rejected')
+    assert.deepEqual(await call('subagent.interrupt', { subagent_id: 'theirs' }), { subagent_id: 'theirs', found: false })
+    assert.equal((await call('subagent.steer', { subagent_id: 'theirs', text: 'left' })).status, 'rejected')
+    assert.equal((await call('subagent.tail', { subagent_id: 'theirs' })).available, false)
+    assert.deepEqual(sent, [['stop', 'w1'], ['steer', 'w1', 'left']])
+    assert.deepEqual((await socket.call('subagent.roster', { profile: 'default' })).result.sessions, [
+      { session_id: 'sess-mock', subagents: 2, background: 0 }, { session_id: 'sess-other', subagents: 1, background: 0 },
+    ])
+  })
+})
+
+test('a subagent starting or stopping is announced on the chat above it', async () => {
+  await withChat(async ({ host, socket }) => {
+    await socket.call('session.resume', { session_id: 'sess-mock' })
+    const { listSessions } = host
+    host.listSessions = async options => [...await listSessions.call(host, options), { sessionId: 'w1', origin: 'subagent', parentSessionId: 'sess-mock' }]
+    host.subagentListener(true, 'sess-mock')
+    host.subagentListener(false, 'w1')
+    await waitUntil(() => eventsOf(socket, 'subagent.complete', 'sess-mock').length === 1, 'the stop was not announced')
+    assert.equal(eventsOf(socket, 'subagent.start', 'sess-mock').length, 1)
+  })
+})
+
 test('session.context_breakdown answers what the context ring draws', async () => {
   await withChat(async ({ host, socket, newChat }) => {
     const { result } = await socket.call('session.context_breakdown', { session_id: 'sess-mock', profile: 'default' })

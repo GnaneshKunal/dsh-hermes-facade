@@ -625,6 +625,30 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     hostSpeech: () => host?.textToSpeech?.(),
     logger,
   })
+  // The app reads a chat's workers again on each of these; they carry no detail.
+  const disposeSubagents = typeof host?.onSubagent === 'function'
+    ? host.onSubagent((working, parentId) => { void announceSubagent(working, parentId).catch(() => {}) })
+    : undefined
+
+  /**
+   * Tell the sockets showing a chat that a subagent under it started or stopped.
+   * @param {boolean} working whether it started.
+   * @param {string} parentId DSH id of the subagent's creator, itself maybe a subagent.
+   * @returns {Promise<void>} resolves once sent.
+   */
+  async function announceSubagent(working, parentId) {
+    if (connections.size === 0) return
+    let top = parentId
+    if ((foreign?.idsOf(top) ?? []).length === 0) {
+      const rows = new Map((await host.listSessions({ includeSubagent: true })).map(row => [row.sessionId, row]))
+      for (const seen = new Set(); rows.get(top)?.origin === 'subagent' && !seen.has(top);) {
+        seen.add(top)
+        top = rows.get(top).parentSessionId
+      }
+    }
+    for (const id of foreign?.idsOf(top) ?? []) hub.publish(working ? 'subagent.start' : 'subagent.complete', {}, id)
+  }
+
   const methods = createMethods({
     backend, hub, runner, requests, sessions, uploadsDir: uploads, botsDir: botFolders, host, foreign, bots, bumpRevision, logger, fast, speech,
     transcript: sessionId => messagePage(sessionId, new URL('http://gateway/?order=latest&limit=500')),
@@ -2164,6 +2188,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
      */
     close() {
       disposeSoul?.()
+      disposeSubagents?.()
       disposeAgentTool?.()
       runner.dispose()
       foreign?.dispose()
