@@ -2398,6 +2398,15 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
       if (rows.some(row => family.has(row?.sessionId) && row.running === true)) {
         refuse('busy', 'This chat is still working. Stop it first, then delete it.')
       }
+      // DSH 0.4 keeps a used chat's Agent, and with it the write lock, until it
+      // exits. A delete would fail on that lock, but only after DSH has already
+      // dropped the chat's schedules and jobs, so it must not be started.
+      // Subagents are different: DSH unloads those itself.
+      const agents = ctx.get('agents')
+      const subagents = new Set(rows.filter(row => row?.origin === 'subagent').map(row => row.sessionId))
+      if ([...family].some(id => !subagents.has(id) && agents?.get(id) !== undefined)) {
+        refuse('loaded', 'DSH keeps a chat open once it is used, so nothing was deleted. Restart DSH, then delete it.')
+      }
       try {
         await registry.deleteSession(sessionId)
       } catch (error) {

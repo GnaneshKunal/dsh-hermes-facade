@@ -374,8 +374,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
       }
       const reply = await backend.call('POST', '/api/session/delete', { body: { session_id: backendId } })
       if (reply.json?.ok !== true) {
-        // Hermex reads 4023 as "open somewhere else, nothing was deleted".
-        throw rpcError(reply.json?.code === 'busy' ? 4023 : -32000, String(reply.json?.error ?? 'Delete refused'))
+        // Hermex drops the message and reads 4023 as "open in another app, so
+        // nothing was deleted"; for a chat DSH still holds that is DSH itself.
+        throw rpcError(['busy', 'loaded'].includes(reply.json?.code) ? 4023 : -32000, String(reply.json?.error ?? 'Delete refused'))
       }
     }
     foreign?.forget(backendId)

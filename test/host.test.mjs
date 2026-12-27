@@ -1671,16 +1671,18 @@ test('a branch sends the cut, and falls back to the message when the turn end is
  * A host whose DSH has a workspace registry, over fixed session rows.
  * @param {Array<object>} items session/list rows.
  * @param {Function} [remove] the registry's deleteSession.
+ * @param {string[]} [loaded] sessions DSH holds an Agent for.
  * @returns {{host: object, deleted: string[]}} adapter and deleted ids.
  */
-function hostWithRegistry(items, remove) {
+function hostWithRegistry(items, remove, loaded = []) {
   const deleted = []
   const host = createDshHost({
     ctx: {
       typertGateway: { async invoke() { return { items } }, async stream() { return (async function* none() {})() } },
       connection: { createPeer: () => ({}) },
       on: () => () => {},
-      get: name => (name === 'workspaceRegistry' ? { deleteSession: remove ?? (async id => { deleted.push(id); return [id] }) } : undefined),
+      get: name => (name === 'workspaceRegistry' ? { deleteSession: remove ?? (async id => { deleted.push(id); return [id] }) }
+        : name === 'agents' ? { get: id => (loaded.includes(id) ? { id } : undefined) } : undefined),
     },
     logger: { info() {}, warn() {} },
   })
@@ -1702,6 +1704,22 @@ test('deleting a chat refuses while it or any chat under it runs', async () => {
   const { host, deleted } = hostWithRegistry(rows())
   await host.deleteSession('root')
   assert.deepEqual(deleted, ['root'])
+})
+
+test('a chat DSH still holds is refused before DSH drops its schedules and jobs', async () => {
+  const rows = [
+    { sessionId: 'root' },
+    { sessionId: 'worker', parentSessionId: 'root', origin: 'subagent' },
+    { sessionId: 'aside', parentSessionId: 'root', origin: 'side' },
+  ]
+  const asked = []
+  const over = loaded => hostWithRegistry(rows, async id => { asked.push(id); return [id] }, loaded).host
+  await assert.rejects(over(['root']).deleteSession('root'), { code: 'loaded', message: /Restart DSH/ })
+  await assert.rejects(over(['aside']).deleteSession('root'), { code: 'loaded' })
+  assert.deepEqual(asked, [])
+  // DSH unloads a chat's subagents itself.
+  await over(['worker', 'elsewhere']).deleteSession('root')
+  assert.deepEqual(asked, ['root'])
 })
 
 test('deleting a chat says why DSH could not', async () => {

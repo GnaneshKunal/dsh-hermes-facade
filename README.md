@@ -233,7 +233,7 @@ and add it in Hermex as its own server.
 | session rename / branch (fork) | full |
 | session pin / archive | full: rows report the real flags; `include_archived`/`archived_limit` list archived chats |
 | session export | full (bounded): JSON, HTML or markdown download with the filename in `Content-Disposition` |
-| session delete | full on DSH 0.4 with its default storage: permanent, takes subagent and side chats along, refused while any of them works |
+| session delete | full on DSH 0.4 with its default storage: permanent, takes subagent and side chats along, refused while any of them works, and until DSH restarts for a chat used since it started |
 | session duplicate / compress / clear / undo / retry / truncate / move / update | not implemented (refusals) |
 | projects (one per DSH workspace) | partial: read-only list |
 | Tasks/cron on the Hermes listener (`/api/cron/*`) | full: list/create/edit/pause/resume/trigger/delete, run history; local delivery only, no cost |

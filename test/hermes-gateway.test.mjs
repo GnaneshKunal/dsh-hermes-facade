@@ -5099,6 +5099,8 @@ test('session.delete refuses a busy chat with the code Hermex reads as "nothing 
     }
     assert.equal((await socket.call('session.delete', { session_id: 'sess-busy' })).error.code, 4023)
     assert.equal(asked, 1)
+    host.deleteSession = async () => { throw Object.assign(new Error('Restart DSH'), { code: 'loaded' }) }
+    assert.equal((await socket.call('session.delete', { session_id: 'sess-busy' })).error.code, 4023)
     host.deleteSession = async () => { asked += 1; throw Object.assign(new Error('needs DSH 0.4'), { code: 'unsupported' }) }
     const refused = await socket.call('session.delete', { session_id: 'sess-busy' })
     assert.equal(refused.error.code, -32000)

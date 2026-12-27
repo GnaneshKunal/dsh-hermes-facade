@@ -9,6 +9,7 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 - **Delete a chat (both listeners).** Deleting is permanent and takes the chat's subagent and
   side chats with it, as in DSH. A chat that is working, or has a subagent working, is refused.
+  So is one used since DSH started: DSH 0.4 keeps it open until it restarts.
   Needs DSH 0.4 and its default file storage; the SQLite storage cannot delete.
 - **What fills the context (Hermes listener).** Tapping the context ring in Hermex 2.6 shows the
   tokens of the system prompt, the tools and the conversation. DSH does not count single files,
