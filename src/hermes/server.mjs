@@ -16,6 +16,7 @@ import { createServer } from 'node:http'
 import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, join, resolve, sep } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { gzipSync } from 'node:zlib'
 
 import { DEFAULT_INTERACTION_TIMEOUT_MS, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE } from '../config.mjs'
@@ -205,6 +206,34 @@ function sendCompressed(req, res, body) {
     'content-length': bytes.length,
   })
   res.end(bytes)
+}
+
+/**
+ * Send an open file stream, with backpressure.
+ *
+ * The stream is destroyed (and its file closed) when the client disconnects,
+ * which a video player does on every seek, so that is not reported. A file that
+ * ends before the promised length drops the connection: ending the response
+ * normally would leave the client waiting for the missing bytes.
+ * @param {import('node:http').ServerResponse} res response.
+ * @param {{status: number, headers: object, stream: import('node:stream').Readable}} reply file reply.
+ * @returns {Promise<void>} resolves when the response is over.
+ */
+async function sendStream(res, reply) {
+  try {
+    res.writeHead(reply.status, reply.headers)
+    await pipeline(reply.stream, async function* (source) {
+      let left = reply.headers['content-length']
+      for await (const chunk of source) {
+        left -= chunk.length
+        yield chunk
+      }
+      if (left !== 0) throw new Error('file changed while it was sent')
+    }, res)
+  } catch {
+    reply.stream.destroy()
+    res.destroy()
+  }
 }
 
 /**
@@ -1540,8 +1569,9 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       return
     }
     if (method === 'GET' && path === '/api/fs/download') {
-      const reply = await files.download(url)
-      if (reply.bytes === undefined) { sendJson(res, reply.status, reply.body); return }
+      const reply = await files.download(url, req.headers)
+      if (reply.stream !== undefined) { await sendStream(res, reply); return }
+      if (reply.bytes === undefined) { sendJson(res, reply.status, reply.body, reply.headers); return }
       res.writeHead(reply.status, reply.headers)
       res.end(reply.bytes)
       return

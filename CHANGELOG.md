@@ -5,6 +5,13 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Added
+
+- **Large videos play and save (Hermes listener).** `/api/fs/download` serves single byte
+  ranges, which Hermex 2.6 uses to stream a video, and streams files over 64 MiB from disk
+  where it answered `413 File too large`. The folder and credential-file checks are the same,
+  and the opened file is checked again before a byte is sent.
+
 ## [0.5.1] - 2026-12-19
 
 ### Fixed
