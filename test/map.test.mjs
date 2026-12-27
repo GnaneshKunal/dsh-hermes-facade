@@ -127,6 +127,45 @@ test('timelineOf carries tool results as persisted tool calls', () => {
   assert.equal(call.duration, 1.5)
 })
 
+/** DSH's `read_image` content (tool-fs `read-image.ts`): an envelope naming the file, then the image. */
+function readImageContent(path) {
+  return [
+    { type: 'text', text: '<path>' + path + '</path>\n<type>image</type>\n<content>\nimage/png image, 2x2 px, 70 bytes\n</content>' },
+    { type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64), mediaType: 'image/png', bytes: 70, width: 2, height: 2 } },
+  ]
+}
+
+test('timelineOf keeps the image a successful tool call looked at', () => {
+  const call = (callId, seq, message, name = 'read_image') => [
+    { type: 'tool/call', seq, time: seq, data: { callId, name, arguments: '{}' } },
+    { type: 'tool/result', seq: seq + 1, time: seq + 1, data: { message: { toolCallId: callId, ...message } } },
+  ]
+  const nested = (callId, seq, path, isError) => ({
+    type: 'tool/ptc-dispatch', seq, time: seq,
+    data: { rootCallId: callId, parentCallId: callId, subCallId: callId + ':ptc:1', name: 'read_image', isError, content: readImageContent(path) },
+  })
+  const program = { isError: false, content: [{ type: 'text', text: 'done' }] }
+  const { toolCalls } = timelineOf([
+    ...call('ok', 1, { isError: false, content: readImageContent('/w/shot.png') }),
+    ...call('failed', 3, { isError: true, content: readImageContent('/w/shot.png') }),
+    ...call('text', 5, { isError: false, content: [{ type: 'text', text: '<path>/w/shot.png</path>' }] }),
+    // A screenshot has an attachment and no file; the client cannot load one.
+    ...call('screenshot', 7, { isError: false, content: readImageContent('/w/shot.png').slice(1) }, 'cua'),
+    ...call('no-extension', 9, { isError: false, content: readImageContent('/w/shot') }),
+    nested('program', 11, '/w/nested.png', false),
+    ...call('program', 12, program, 'run_code'),
+    nested('program-failed', 14, '/w/nested.png', true),
+    ...call('program-failed', 15, program, 'run_code'),
+    // Compaction replaces the first result with a pruned one.
+    { type: 'tool/result', seq: 17, time: 17, surfaceOp: { op: 'replace' }, sourceEventSeqs: [2], data: { message: { toolCallId: 'ok', content: [{ type: 'text', text: '[pruned]' }] } } },
+  ])
+  assert.deepEqual(toolCalls.map(entry => [entry.tid, entry.image_path]), [
+    ['ok', '/w/shot.png'], ['failed', undefined], ['text', undefined], ['screenshot', undefined],
+    ['no-extension', undefined], ['program', '/w/nested.png'], ['program-failed', undefined],
+  ])
+  assert.equal('image_path' in toolCalls[1], false, 'a call without an image has no key')
+})
+
 test('timelineOf keeps an error verdict on a persisted tool call', () => {
   const base = 1_800_000_000_000
   const timeline = timelineOf([

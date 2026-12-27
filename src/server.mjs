@@ -16,7 +16,7 @@ import { COOKIE_NAME, createAuth, safeEqual } from './auth.mjs'
 import { CronRefusal, cancelPlanOf, checkCatchUp, deliveryTargetsOf, jobOf, parseTiming, runsOf, stopReasonOf } from './cron.mjs'
 import { exportFilename, exportFormat, renderExport } from './exporter.mjs'
 import { clip, createRequestLog } from './log.mjs'
-import { detailOf, epochSeconds, normaliseEvent, pageMessages, summaryOf, timelineOf, turnOutcomeOf } from './map.mjs'
+import { detailOf, epochSeconds, normaliseEvent, pageMessages, summaryOf, timelineOf, toolImageOf, turnOutcomeOf } from './map.mjs'
 import { openSse } from './sse.mjs'
 import { createStreamRegistry } from './streams.mjs'
 
@@ -579,6 +579,8 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
     }
     if (frame?.type !== 'event') return false
     const event = normaliseEvent(frame.event)
+    stream.toolImages ??= new Map()
+    const toolImage = toolImageOf(frame.event, stream.toolImages)
     switch (event.type) {
       case 'tool/call':
         registry.publish(stream, 'tool', {
@@ -596,6 +598,7 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
           preview: String(event.data.preview ?? ''),
           is_error: event.data.isError === true,
           tid: String(event.data.callId ?? ''),
+          ...(toolImage === undefined ? {} : { image_path: toolImage }),
         })
         return false
       case 'assistant/message': {

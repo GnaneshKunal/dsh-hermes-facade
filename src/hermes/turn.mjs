@@ -112,6 +112,8 @@ export function fastInfoOf(on) {
  *   another client started is running on the session, so a prompt must wait.
  * @param {(id: string) => string[]} [options.aliasesOf] other ids the same chat is open on.
  * @param {number} [options.interactionTimeoutMs] how long a card waits; 0 never expires it.
+ * @param {(path: string) => Promise<string|undefined>} [options.loadableImage] the
+ *   path when the app may download it, for a tool row's `image_path`.
  * @param {object} [options.logger] logger.
  * @param {() => number} [options.now] epoch seconds.
  * @returns {object} runner.
@@ -127,6 +129,7 @@ export function createTurnRunner({
   externalBusy = () => false,
   aliasesOf = () => [],
   interactionTimeoutMs = DEFAULT_INTERACTION_TIMEOUT_MS,
+  loadableImage = async () => undefined,
   logger = console,
   now = () => Math.floor(Date.now() / 1000),
 }) {
@@ -389,11 +392,13 @@ export function createTurnRunner({
           }, sessionId)
         } else if (frame.event === 'tool_complete') {
           const toolId = String(data.tid ?? '')
+          const image = data.image_path === undefined ? undefined : await loadableImage(data.image_path)
           emit('tool.complete', {
             name: toolNames.get(toolId) ?? '',
             ...(toolId.length > 0 ? { tool_id: toolId } : {}),
             result: typeof data.preview === 'string' ? data.preview : '',
             ...(data.is_error === true ? { is_error: true } : {}),
+            ...(image === undefined ? {} : { image_path: image }),
           }, sessionId)
         } else if (frame.event === 'title') {
           if (typeof data.title === 'string' && data.title.length > 0) {

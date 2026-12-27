@@ -5,6 +5,13 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ## [Unreleased]
 
+### Added
+
+- **A tool row shows the image it read (Hermes listener).** Expanding a `read_image` call in
+  Hermex 2.6 shows the picture, live and after reopening the chat, including one read inside a
+  `run_code` program. Only files the app may download are offered. Screenshots and other images
+  DSH keeps only as attachments are not shown yet.
+
 ## [0.5.1] - 2026-12-19
 
 ### Fixed

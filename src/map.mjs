@@ -289,6 +289,40 @@ export function toolResultOf(data) {
   }
 }
 
+/** File extensions the client draws as an image (TranscriptMedia.swift); it refuses any other path. */
+const RASTER_IMAGE_PATH = /^\/.*\.(?:bmp|gif|heic|heif|ico|jpe?g|png|tiff?|webp)$/i
+
+/**
+ * The image file one tool call looked at, or undefined.
+ *
+ * DSH's `read_image` answers with an envelope naming the file (`<path>`) beside
+ * an image block. Inside a `run_code` program the same content is logged as
+ * `tool/ptc-dispatch` before the program's own `tool/result`, so it is kept in
+ * `nested` and handed to the program's row, the only one the client draws.
+ *
+ * An image without a file (a screenshot, an MCP image) has only an attachment
+ * id, which the Hermes app cannot load, so it yields nothing.
+ * @param {object} event raw or normalised event ({type, data}).
+ * @param {Map<string, string>} nested callId -> image path seen inside that call; updated here.
+ * @returns {string|undefined} absolute path, for a successful `tool/result` only.
+ */
+export function toolImageOf(event, nested) {
+  const data = event?.data ?? {}
+  const pathIn = content => imageRefsOf(content).map(ref => ref.path).find(path => RASTER_IMAGE_PATH.test(path ?? ''))
+  if (event?.type === 'tool/ptc-dispatch') {
+    const callId = String(data.rootCallId ?? data.parentCallId ?? '')
+    const path = data.isError === true ? undefined : pathIn(data.content)
+    if (path !== undefined && !nested.has(callId)) nested.set(callId, path)
+    return undefined
+  }
+  if (event?.type !== 'tool/result') return undefined
+  const { callId, isError } = toolResultOf(data)
+  if (isError) return undefined
+  const blocks = Array.isArray(data.message?.content) ? data.message.content : []
+  return pathIn(blocks.flatMap(block => (block?.type === 'tool-result' ? block.content ?? [] : [block])))
+    ?? nested.get(String(callId ?? ''))
+}
+
 /**
  * Turn durable DSH session events into the transcript Hermex renders.
  *
@@ -308,6 +342,8 @@ export function timelineOf(events) {
   const callEntries = new Map()
   /** persisted entry -> call time in ms, for duration. */
   const callTimes = new Map()
+  /** callId -> image a program's nested call looked at. */
+  const nestedImages = new Map()
   /** event seq -> its time in ms, so a compaction replacement can price its result. */
   const eventTimes = new Map()
   /** Last assistant message, so tool calls attach to the row that issued them. */
@@ -421,6 +457,10 @@ export function timelineOf(events) {
       }
       continue
     }
+    if (event.type === 'tool/ptc-dispatch') {
+      toolImageOf(event, nestedImages)
+      continue
+    }
     if (event.type === 'tool/result') {
       const result = toolResultOf(data)
       const callId = String(result.callId ?? '')
@@ -432,6 +472,9 @@ export function timelineOf(events) {
           : result.preview
       }
       entry.is_error = result.isError
+      // A compacted result loses its image block; the row keeps the image it had.
+      const image = toolImageOf(event, nestedImages)
+      if (image !== undefined) entry.image_path = image
       const callTime = callTimes.get(entry)
       const resultTime = event?.time > 1e12 ? event.time : (typeof event?.time === 'number' ? event.time * 1000 : undefined)
       // Compaction re-surfaces a pruned result as a replacement node whose own
