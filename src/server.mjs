@@ -1004,7 +1004,9 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
           return
         }
         const timeline = timelineOf(snapshot.events)
-        const page = pageMessages(timeline.messages, { limit, before, initial: historyPage })
+        // The Hermes listener asks for the whole window: its client counts
+        // messages from the first one it has, and a branch counts from here.
+        const page = pageMessages(timeline.messages, { limit, before, initial: historyPage, max: Math.max(500, historyWindow) })
         const visibility = await sessionVisibility()
         const detail = detailOf(
           item ?? { sessionId },
