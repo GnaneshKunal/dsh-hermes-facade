@@ -21,10 +21,12 @@
  *   and slots in the prompt only if exactly one unseen user row is there
  *   (`ChatViewModel.swift:7661-7666`). So `message.start` is published only
  *   once DSH has appended the turn's `user/message`, which `session/follow`
- *   delivers after the event is in the log. A turn with no user message (a
- *   goal round, a scheduled task) is announced on its first output instead,
- *   and the client shows no prompt, which is the truth. No prompt text is ever
- *   put in a frame.
+ *   delivers after the event is in the log. No prompt text is ever put in a
+ *   frame.
+ * - A turn nobody prompted (a goal round, a subagent reporting back) gets no
+ *   `message.start`: the client would take the phone's own last message for
+ *   the prompt and show it a second time. It gets the running `session.info`
+ *   only, and its first output opens the turn (`ensureTurn`).
  * - `message.delta`, `reasoning.delta`, `tool.start` and `tool.complete` stream
  *   the reply exactly as for the phone's own turn, and `message.complete`'s
  *   `text` is what was streamed, so `hermesTurnDidComplete`
@@ -233,6 +235,8 @@ export function createForeignTurns({
       startedAt: secondsOf(time),
       ids,
       announced: false,
+      prompted: false,
+      started: false,
       info: undefined,
       text: '',
       toolNames: new Map(),
@@ -251,7 +255,7 @@ export function createForeignTurns({
   }
 
   /**
-   * Show the phone a foreign turn: running info, then `message.start`.
+   * Show the phone a foreign turn: running info, then `message.start` if someone prompted it.
    *
    * `turn_id` makes the client wait for `session.info {running: false}` as well
    * as `message.complete` (`HermesChatTurnCoordinator.swift:995`). `session.info`
@@ -263,16 +267,30 @@ export function createForeignTurns({
    * @returns {Promise<void>} resolves once published.
    */
   async function announce(follower, turn) {
-    if (turn.kind !== 'foreign' || turn.announced) return
+    if (turn.kind !== 'foreign') return
+    if (!turn.announced) await showRunning(follower, turn)
+    // Later than the first output it would end the turn that output opened.
+    if (!turn.prompted || turn.started) return
+    turn.started = true
+    const turnId = follower.backendId + ':' + (turn.number ?? turn.startedAt)
+    for (const id of turn.ids) hub.publish('message.start', { role: 'assistant', turn_id: turnId }, id)
+  }
+
+  /**
+   * Mark a foreign turn running on the phone, so it can be stopped, a prompt
+   * sent meanwhile is queued, and a failure before any output is shown.
+   * @param {object} follower follower.
+   * @param {object} turn turn state.
+   * @returns {Promise<void>} resolves once published.
+   */
+  async function showRunning(follower, turn) {
     turn.announced = true
     turn.info = await infoFor(follower)
-    const turnId = follower.backendId + ':' + (turn.number ?? turn.startedAt)
     for (const id of turn.ids) {
       // Pin the replay ring at the turn's first frame, as the runner does, so a
       // phone that reconnects mid-turn replays it without a hole.
       hub.beginTurn?.(id)
       hub.publish('session.info', { ...turn.info, session_id: id, running: true, turn_started_at: turn.startedAt }, id)
-      hub.publish('message.start', { role: 'assistant', turn_id: turnId }, id)
     }
     turn.info = withoutApprovals(turn.info)
     publishSessionsChanged(hub)
@@ -295,6 +313,7 @@ export function createForeignTurns({
   async function adopt(follower, turn) {
     if (turn.kind !== 'foreign') return
     turn.announced = true
+    turn.started = true
     turn.info = await infoFor(follower)
     for (const id of turn.ids) {
       hub.beginTurn?.(id)
@@ -309,7 +328,7 @@ export function createForeignTurns({
    *
    * The statuses are the runner's: `complete`, `interrupted` for a stop, and
    * `error` with DSH's reason. `session.info {running: false}` follows, since
-   * `message.start` carried a `turn_id`.
+   * the client waits for it once it was told the turn runs.
    *
    * @param {object} follower follower.
    * @param {{status: string, message?: string}} outcome DSH outcome (`turnOutcomeOf`).
@@ -379,6 +398,7 @@ export function createForeignTurns({
       const turn = follower.turn
       if (turn === null || turn.kind !== 'foreign') return
       await announce(follower, turn)
+      turn.started = true
       if (chunk.type === 'text-delta' || chunk.type === 'text') {
         turn.text += text
         publish(turn, 'message.delta', { text })
@@ -403,16 +423,21 @@ export function createForeignTurns({
         return
       }
       case 'user/message': {
+        // DSH logs what it injects (a subagent's report, the time) as a user
+        // message too; only kind "user" or none is somebody's prompt.
+        const turn = follower.turn
+        if (turn === null) return
         // The prompt is now in the log, so the client's one transcript read at
         // message.start finds it.
-        const turn = follower.turn
-        if (turn !== null) await announce(follower, turn)
+        if (['user', undefined].includes(raw.data?.source?.kind)) turn.prompted = true
+        await announce(follower, turn)
         return
       }
       case 'tool/call': {
         const turn = follower.turn
         if (turn === null || turn.kind !== 'foreign') return
         await announce(follower, turn)
+        turn.started = true
         const event = normaliseEvent(raw)
         const toolId = String(event.data.callId ?? '')
         const name = String(event.data.name ?? '')
@@ -424,6 +449,7 @@ export function createForeignTurns({
         const turn = follower.turn
         if (turn === null || turn.kind !== 'foreign') return
         await announce(follower, turn)
+        turn.started = true
         const event = normaliseEvent(raw)
         const toolId = String(event.data.callId ?? '')
         const path = toolImageOf(raw, turn.toolImages)
@@ -446,6 +472,7 @@ export function createForeignTurns({
         const turn = follower.turn
         if (turn === null || turn.kind !== 'foreign') return
         await announce(follower, turn)
+        turn.started = true
         const event = normaliseEvent(raw)
         // The chat stream's safety net: a reply whose chunks never arrived is
         // still delivered once, from the settled message.

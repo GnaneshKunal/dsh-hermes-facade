@@ -37,6 +37,8 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Fixed
 
+- **Your last message no longer appears twice when a subagent reports back (Hermes listener).**
+  DSH starts a turn by itself then, and Hermex took your previous message for its prompt.
 - **Search finds message text again on DSH 0.4.** DSH 0.4 replaced `session/search` with the
   streamed `session/searchStream`, so search matched only titles and ids, with nothing but a
   log line to show for it. The new endpoint is used, and the old one on DSH 0.3 and older. A
