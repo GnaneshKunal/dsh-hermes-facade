@@ -4597,7 +4597,7 @@ test('a tool row shows the image its call looked at, live and after reopening', 
       { type: 'tool/result', data: { message: { toolCallId: 'silent', isError: false, content: [image] } } },
     ].map(event => ({ seq: harness.host.nextSeq(), time: Date.now(), ...event })))
     const silent = await api(harness.base, '/api/sessions/sess-mock/messages?order=latest&limit=50&offset=0', { cookie })
-    assert.deepEqual(JSON.parse(silent.json.messages.find(entry => entry.role === 'tool').content), { result: 'shot.png', image_path: shot })
+    assert.deepEqual(JSON.parse(silent.json.messages.find(entry => entry.tool_call_id === 'silent').content), { result: 'shot.png', image_path: shot })
 
     // The reference loads through the route the client uses, and the fenced one would not.
     const download = await fetch(harness.base + '/api/fs/download?path=' + encodeURIComponent(shot) + '&session_id=sess-mock', { headers: { cookie } })
