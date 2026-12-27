@@ -601,6 +601,20 @@ export function createForeignTurns({
   }
 
   /**
+   * A chat was deleted: no socket holds it, and nothing reopens its stream.
+   * Called before its draft is forgotten, which ends the id mapping.
+   * @param {string} backendId DSH session id.
+   * @returns {void}
+   */
+  function forget(backendId) {
+    for (const [connection, list] of held) {
+      held.set(connection, list.filter(id => sessions.resolve(id) !== backendId))
+    }
+    const follower = followers.get(backendId)
+    if (follower !== undefined) stop(follower)
+  }
+
+  /**
    * The shown foreign turn of a client id, if any.
    * @param {string} clientId id the phone holds.
    * @returns {{follower: object, turn: object}|undefined} turn.
@@ -666,5 +680,5 @@ export function createForeignTurns({
     return (held.get(connection) ?? []).findLast(id => isBacked(id) && sessions.resolve(id) === backendId)
   }
 
-  return { open, refresh, release, idsOf, heldId, isActive, activeIds, interrupt, dispose, followers }
+  return { open, refresh, release, forget, idsOf, heldId, isActive, activeIds, interrupt, dispose, followers }
 }

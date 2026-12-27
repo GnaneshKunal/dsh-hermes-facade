@@ -644,6 +644,7 @@ export function createTurnRunner({
     interrupt,
     steer,
     isRunning,
+    keyOf,
     isStarting,
     serialOf,
     drain,

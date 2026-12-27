@@ -5182,6 +5182,105 @@ test('an unreadable permission is shown as unknown, never as Manual', async () =
   })
 })
 
+test('session.delete removes a chat for good, under either of its ids', async () => {
+  await withChat(async ({ harness, host, socket, newChat, prompt }) => {
+    for (const byStoredId of [false, true]) {
+      const before = new Set((await host.listSessions()).map(row => row.sessionId))
+      const draft = await newChat()
+      await prompt(draft)
+      const stored = (await host.listSessions()).map(row => row.sessionId).find(id => !before.has(id))
+      assert.equal(typeof stored, 'string')
+      const id = byStoredId ? stored : draft
+      const reply = await socket.call('session.delete', { session_id: id, profile: 'default' })
+      assert.deepEqual(reply.result, { deleted: id })
+      assert.equal((await host.listSessions()).some(row => row.sessionId === stored), false)
+      const { sessions } = (await socket.call('session.list', {})).result
+      assert.equal(sessions.some(row => [draft, stored].includes(row.id)), false)
+      assert.notEqual((await socket.call('session.delete', { session_id: id })).error, undefined)
+    }
+    // A chat nothing was sent in has no DSH session to delete.
+    const empty = await newChat()
+    host.deleteSession = async () => { throw new Error('DSH must not be asked') }
+    assert.deepEqual((await socket.call('session.delete', { session_id: empty })).result, { deleted: empty })
+    assert.equal(harness.host, host)
+  })
+})
+
+test('session.delete refuses a busy chat with the code Hermex reads as "nothing was deleted"', async () => {
+  await withChat(async ({ harness, host, socket }) => {
+    host.seed('sess-busy', [])
+    let asked = 0
+    host.deleteSession = async () => {
+      asked += 1
+      throw Object.assign(new Error('This chat is still working. Stop it first, then delete it.'), { code: 'busy' })
+    }
+    assert.equal((await socket.call('session.delete', { session_id: 'sess-busy' })).error.code, 4023)
+    assert.equal(asked, 1)
+    host.deleteSession = async () => { throw Object.assign(new Error('Restart DSH'), { code: 'loaded' }) }
+    assert.equal((await socket.call('session.delete', { session_id: 'sess-busy' })).error.code, 4023)
+    host.deleteSession = async () => { asked += 1; throw Object.assign(new Error('needs DSH 0.4'), { code: 'unsupported' }) }
+    const refused = await socket.call('session.delete', { session_id: 'sess-busy' })
+    assert.equal(refused.error.code, -32000)
+    assert.match(refused.error.message, /needs DSH 0\.4/)
+
+    // Another client's turn on an open chat is refused before DSH is asked.
+    await socket.call('session.resume', { session_id: 'sess-mock' })
+    const turn = otherClientTurn(harness.host, 'sess-mock', { turn: 31 })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    turn.start()
+    await waitUntil(() => eventsOf(socket, 'message.start', 'sess-mock').length > 0, 'the other turn was not shown')
+    asked = 0
+    assert.equal((await socket.call('session.delete', { session_id: 'sess-mock' })).error.code, 4023)
+    assert.equal(asked, 0)
+    turn.end()
+  })
+})
+
+test('a chat whose first prompt is starting is not deleted, only to come back', async () => {
+  await withChat(async ({ host, socket, newChat }) => {
+    const { ensureSession } = host
+    let entered = false
+    host.ensureSession = async function (...args) {
+      entered = true
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return ensureSession.apply(this, args)
+    }
+    const draft = await newChat()
+    const submitted = socket.call('prompt.submit', { session_id: draft, text: 'hello' })
+    await waitUntil(() => entered, 'the chat was not being created')
+    assert.equal((await socket.call('session.delete', { session_id: draft })).error?.code, 4023)
+    assert.equal((await submitted).error, undefined)
+    await waitUntil(() => eventsOf(socket, 'message.complete', draft).length > 0, 'the turn did not end', 8000)
+  })
+})
+
+test('a deleted chat is not followed again', async () => {
+  await withChat(async ({ host, socket }) => {
+    const { follow } = host
+    let follows = 0
+    host.follow = function (id, options) { if (id === 'sess-mock') follows += 1; return follow.call(this, id, options) }
+    await socket.call('session.resume', { session_id: 'sess-mock' })
+    await waitUntil(() => follows === 1, 'the open chat was not followed')
+    assert.equal((await socket.call('session.delete', { session_id: 'sess-mock' })).error, undefined)
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    assert.equal(follows, 1)
+  })
+})
+
+test('session.context_breakdown answers what the context ring draws', async () => {
+  await withChat(async ({ host, socket, newChat }) => {
+    const { result } = await socket.call('session.context_breakdown', { session_id: 'sess-mock', profile: 'default' })
+    assert.deepEqual(result.categories.map(row => [row.id, row.tokens]), [['system_prompt', 3000], ['tool_definitions', 7000], ['conversation', 500]])
+    assert.equal(result.estimated_total, 10500)
+    assert.deepEqual([result.context_used, result.context_max, result.context_percent, result.context_estimated], [11000, 200000, 6, false])
+    assert.deepEqual(result.context_files, [])
+    host.contextBreakdown = async () => ({ system: 1, tools: 2, messages: 3 })
+    const estimate = (await socket.call('session.context_breakdown', { session_id: 'sess-mock' })).result
+    assert.deepEqual([estimate.context_used, estimate.context_estimated, 'context_max' in estimate], [6, true, false])
+    assert.equal((await socket.call('session.context_breakdown', { session_id: await newChat() })).error.code, -32000)
+  })
+})
+
 test('a branch from a message cuts there, counting as the Hermes app does', async () => {
   await withChat(async ({ harness, socket }) => {
     const forks = []

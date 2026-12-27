@@ -1961,7 +1961,12 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         return
       }
       if (method === 'DELETE') {
-        sendJson(res, 400, { detail: 'Session delete is not supported by DeepSeek Harness' })
+        try {
+          await methods.dispatch('session.delete', { session_id: sessionId })
+          sendJson(res, 200, { ok: true })
+        } catch (error) {
+          sendJson(res, error?.code === 4023 ? 409 : 400, { detail: String(error?.message ?? error) })
+        }
         return
       }
     }

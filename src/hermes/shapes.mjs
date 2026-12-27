@@ -269,6 +269,37 @@ export function usageOf(usage) {
   return { input, output, ...(max > 0 ? { context_used: used, context_max: max } : {}) }
 }
 
+/**
+ * The `session.context_breakdown` reply behind Hermex's context ring.
+ *
+ * DSH counts the system prompt, the tools and the messages; it does not price
+ * single files, so `context_files` stays empty. Until a provider has measured a
+ * prompt, the estimate stands in for the used size and is marked as one.
+ * @param {{system: number, tools: number, messages: number, used?: number, max?: number}} parts token counts.
+ * @returns {object} reply.
+ */
+export function contextBreakdownOf(parts) {
+  const total = parts.system + parts.tools + parts.messages
+  const used = parts.used ?? total
+  return {
+    categories: [
+      { id: 'system_prompt', label: 'System prompt', tokens: parts.system },
+      { id: 'tool_definitions', label: 'Tool definitions', tokens: parts.tools },
+      { id: 'conversation', label: 'Conversation', tokens: parts.messages },
+    ],
+    estimated_total: total,
+    context_estimated: parts.used === undefined,
+    context_source: parts.used === undefined ? 'local_estimate' : 'provider',
+    context_used: used,
+    ...(parts.max === undefined ? {} : {
+      context_max: parts.max,
+      context_percent: Math.min(100, Math.round((used / parts.max) * 100)),
+    }),
+    context_files: [],
+    prompt_cache: null,
+  }
+}
+
 /** Goal phase to the status vocabulary the phone's goal controls read. */
 const GOAL_STATUS = { active: 'active', paused: 'paused', blocked: 'blocked', complete: 'done' }
 
