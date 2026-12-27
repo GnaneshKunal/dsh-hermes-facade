@@ -63,7 +63,7 @@ partial set half-renders.
 | Rename | `POST /api/session/rename` | **WORKS** | title updates | — |
 | Branch / fork | `POST /api/session/branch` | **WORKS** | child session; needs a completed turn | — |
 | Pin / archive (action) | `POST /api/session/{pin,archive}` | **WORKS** | accepted and visible on the next list read | — |
-| Delete | `POST /api/session/delete` | **STUB** | "Not supported by DeepSeek Harness"; the row stays | needs DSH: no session-delete RPC |
+| Delete | `POST /api/session/delete` | **WORKS** | permanent; a working chat is refused | DSH 0.4, default storage |
 | Duplicate | `POST /api/session/duplicate` | **STUB** | same refusal | needs DSH: no session import/copy RPC |
 | Export / share | `GET /api/session/export` | **WORKS** (bounded) | JSON (default), HTML or markdown transcript with the share-sheet filename; the JSON form is what Move to Hermes imports | — |
 | Compress / clear / undo / retry / truncate / move / update | `POST /api/session/*` | **STUB** | "Not supported"; edit, regenerate, undo, clear and project-move are unavailable | mostly needs DSH; `update` (model/workspace) is bridgeable |
@@ -177,7 +177,7 @@ through the durable parent address.
 | Mark unread | `PATCH … {unread}` | **400** | refused with a detail; DSH has no unread flag | — |
 | Branch / fork | `session.branch` | **WORKS** | a copy; needs a completed turn | — |
 | Move to folder | `session.workspace.move` | **PARTIAL** | works for a chat with no messages; refused afterwards with an explanation | needs a DSH cwd-change primitive |
-| Delete | `session.delete`, `DELETE /api/sessions/{id}` | **STUB** | "not supported by DeepSeek Harness" | needs DSH |
+| Delete | `session.delete`, `DELETE /api/sessions/{id}` | **WORKS** | permanent; a working chat answers `4023` / 409 | DSH 0.4, default storage |
 | Duplicate / import | `POST /api/sessions/import` | **STUB** | 400: DSH cannot inject a transcript, so Move to Hermes cannot land here yet | needs DSH |
 | Export | `GET /api/sessions/{id}/export` | **WORKS** | JSON transcript download (the form Move to Hermes imports) | bounded by the host snapshot |
 | Search | `GET /api/sessions/search`, `session/searchStream` | **WORKS** (REST) | the list search field returns id/content/title matches; host content rows carry no excerpt (DSH exposes no author), the Legacy rows keep `match_preview`; the RPC stays `-32601` (2.0.1 uses the REST route) | — |

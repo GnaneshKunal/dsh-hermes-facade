@@ -476,11 +476,16 @@ test('session actions answer instead of 404ing', async t => {
 
   // No DSH equivalent: still a 200 with an honest message, never the scary
   // "server endpoint was not found" the app shows for a 404.
-  const unsupported = await post('/api/session/delete', { session_id: id })
+  const unsupported = await post('/api/session/duplicate', { session_id: id })
   assert.equal(unsupported.status, 200)
   const body = await unsupported.json()
   assert.equal(body.ok, false)
   assert.match(body.error, /not supported/i)
+
+  assert.deepEqual(await (await post('/api/session/delete', { session_id: id })).json(), { ok: true })
+  const after = await (await fetch(base + '/api/sessions?include_archived=1', { headers: { cookie } })).json()
+  assert.equal(after.sessions.some(row => row.session_id === id), false)
+  assert.equal((await (await post('/api/session/delete', { session_id: id })).json()).ok, false)
 })
 
 test('approval pending carries the command and description the phone needs', async t => {

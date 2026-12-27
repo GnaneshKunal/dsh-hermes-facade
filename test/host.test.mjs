@@ -1666,3 +1666,60 @@ test('a branch sends the cut, and falls back to the message when the turn end is
   assert.deepEqual(sent, [{ sessionId: 's' }])
   await assert.rejects(host.forkSession({ sessionId: 's', atSeq: 10, messageSeq: 10 }), /not stored/)
 })
+
+/**
+ * A host whose DSH has a workspace registry, over fixed session rows.
+ * @param {Array<object>} items session/list rows.
+ * @param {Function} [remove] the registry's deleteSession.
+ * @returns {{host: object, deleted: string[]}} adapter and deleted ids.
+ */
+function hostWithRegistry(items, remove) {
+  const deleted = []
+  const host = createDshHost({
+    ctx: {
+      typertGateway: { async invoke() { return { items } }, async stream() { return (async function* none() {})() } },
+      connection: { createPeer: () => ({}) },
+      on: () => () => {},
+      get: name => (name === 'workspaceRegistry' ? { deleteSession: remove ?? (async id => { deleted.push(id); return [id] }) } : undefined),
+    },
+    logger: { info() {}, warn() {} },
+  })
+  return { host, deleted }
+}
+
+test('deleting a chat refuses while it or any chat under it runs', async () => {
+  const rows = running => [
+    { sessionId: 'root', running: running === 'root' },
+    { sessionId: 'child', parentSessionId: 'root', origin: 'subagent', running: running === 'child' },
+    { sessionId: 'grandchild', parentSessionId: 'child', origin: 'subagent', running: running === 'grandchild' },
+    { sessionId: 'other', running: true },
+  ]
+  for (const busy of ['root', 'child', 'grandchild']) {
+    const { host, deleted } = hostWithRegistry(rows(busy))
+    await assert.rejects(host.deleteSession('root'), { code: 'busy' }, busy)
+    assert.deepEqual(deleted, [])
+  }
+  const { host, deleted } = hostWithRegistry(rows())
+  await host.deleteSession('root')
+  assert.deepEqual(deleted, ['root'])
+})
+
+test('deleting a chat says why DSH could not', async () => {
+  const named = name => async () => { throw Object.assign(new Error('raw'), { name }) }
+  const reject = (name, expected) => assert.rejects(hostWithRegistry([], named(name)).host.deleteSession('s'), expected)
+  await reject('WorkspaceSessionDeleteUnsupportedError', { code: 'unsupported' })
+  await reject('SessionAlreadyOwnedError', { code: 'busy' })
+  await reject('WorkspaceSessionReleaseTimeoutError', { code: 'busy' })
+  await reject('WorkspaceUnknownSessionError', /raw/)
+  await assert.rejects(hostOver({}).deleteSession('s'), { code: 'unsupported' })
+})
+
+test('the context breakdown needs all three DSH counts', async () => {
+  const over = values => hostOver({ invoke: async () => ({ values }) }).contextBreakdown('s')
+  const contextBreakdown = { systemTokens: 1, toolsTokens: 2, messageTokens: 3 }
+  assert.deepEqual(await over({ contextBreakdown, contextPressure: { pressureTokens: 9, contextWindow: 100 } }),
+    { system: 1, tools: 2, messages: 3, used: 9, max: 100 })
+  assert.deepEqual(await over({ contextBreakdown }), { system: 1, tools: 2, messages: 3 })
+  assert.equal(await over({ contextBreakdown: { systemTokens: 1 } }), undefined)
+  assert.equal(await over({}), undefined)
+})

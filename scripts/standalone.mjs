@@ -577,6 +577,17 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
       }
       return { ok: true }
     },
+    async deleteSession(sessionId) {
+      const record = sessions.get(sessionId)
+      if (record === undefined) throw new Error("cannot delete session '" + sessionId + "': no such session")
+      if (record.running === true) throw Object.assign(new Error('This chat is still working. Stop it first, then delete it.'), { code: 'busy' })
+      sessions.delete(sessionId)
+      pinned.delete(sessionId)
+      archived.delete(sessionId)
+    },
+    async contextBreakdown(sessionId) {
+      return sessions.has(sessionId) ? { system: 3000, tools: 7000, messages: 500, used: 11000, max: 200000 } : undefined
+    },
     async forkSession({ sessionId }) {
       const created = ensure(undefined)
       created.projections = { values: { title: 'Fork of ' + ((sessions.get(sessionId)?.projections.values.title) ?? sessionId) } }

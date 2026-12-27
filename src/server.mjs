@@ -1364,7 +1364,24 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
 
       // Actions DSH has no equivalent for: answer 200 with an honest error so
       // the app shows a message instead of "the server endpoint was not found".
-      if (method === 'POST' && ['/api/session/delete', '/api/session/duplicate', '/api/session/compress', '/api/session/clear', '/api/session/undo', '/api/session/retry', '/api/session/truncate', '/api/session/move', '/api/session/export', '/api/session/import_cli'].includes(path)) {
+      if (method === 'POST' && path === '/api/session/delete') {
+        const body = await readJson(req)
+        const sessionId = String(body.session_id ?? '')
+        if (!sessionId) { sendJson(res, 400, { ok: false, error: 'session_id required' }); return }
+        try {
+          await host.deleteSession(sessionId)
+          sendJson(res, 200, { ok: true })
+        } catch (error) {
+          sendJson(res, 200, {
+            ok: false,
+            error: String(error?.message ?? error),
+            ...(typeof error?.code === 'string' ? { code: error.code } : {}),
+          })
+        }
+        return
+      }
+
+      if (method === 'POST' && ['/api/session/duplicate', '/api/session/compress', '/api/session/clear', '/api/session/undo', '/api/session/retry', '/api/session/truncate', '/api/session/move', '/api/session/export', '/api/session/import_cli'].includes(path)) {
         notes.stub = 'session-action'
         sendJson(res, 200, { ok: false, error: 'Not supported by DeepSeek Harness' })
         return

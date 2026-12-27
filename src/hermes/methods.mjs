@@ -15,7 +15,7 @@ import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import { basename, extname, join, sep } from 'node:path'
 
 import { approvalInfoOf, ASK_PRESET, AUTO_PRESET, FULL_ACCESS_PRESET, presetForMode, readPreset } from './approvals.mjs'
-import { commandsOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
+import { commandsOf, contextBreakdownOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
 import { SpeechError, VOICE_COMMAND } from './speech.mjs'
 import { FastUnavailable, OPENROUTER_PLUS_HINT } from './fast.mjs'
 
@@ -359,6 +359,28 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
    */
   function isUnpromoted(sessionId) {
     return sessions.isDraft(sessionId) && sessions.resolve(sessionId) === sessionId
+  }
+
+  /**
+   * Delete a chat for good, in DSH and in the draft map.
+   * @param {string} sessionId client id.
+   * @returns {Promise<void>} resolves once it is gone.
+   */
+  async function deleteChat(sessionId) {
+    const backendId = sessions.resolve(sessionId)
+    if (!isUnpromoted(sessionId)) {
+      if (runner.isRunning(runner.keyOf(sessionId)) || foreign?.isActive(sessionId) === true) {
+        throw rpcError(4023, 'This chat is still working. Stop it first, then delete it.')
+      }
+      const reply = await backend.call('POST', '/api/session/delete', { body: { session_id: backendId } })
+      if (reply.json?.ok !== true) {
+        // Hermex reads 4023 as "open somewhere else, nothing was deleted".
+        throw rpcError(reply.json?.code === 'busy' ? 4023 : -32000, String(reply.json?.error ?? 'Delete refused'))
+      }
+    }
+    foreign?.forget(backendId)
+    // A chat created here is also known by its draft id, whichever id was sent.
+    for (let owner = sessions.ownerOf(backendId); owner !== undefined; owner = sessions.ownerOf(backendId)) sessions.forget(owner.id)
   }
 
   /**
@@ -1035,8 +1057,12 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (reply.json?.ok !== true) throw rpcError(-32000, reply.json?.error ?? 'Rename refused')
         return { title, session_key: sessionId }
       }
-      case 'session.delete':
-        throw rpcError(-32000, 'Session delete is not supported by DeepSeek Harness')
+      case 'session.delete': {
+        const sessionId = String(p.session_id ?? '')
+        if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+        await deleteChat(sessionId)
+        return { deleted: sessionId }
+      }
       case 'session.branch': {
         const sessionId = String(p.session_id ?? '')
         if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
@@ -1501,6 +1527,13 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         const read = controlOf(await host.sessionGoal(sessions.resolve(sessionId)))
         completeControl(read.control)
         return read
+      }
+      case 'session.context_breakdown': {
+        const sessionId = String(p.session_id ?? '')
+        if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+        const parts = isUnpromoted(sessionId) ? undefined : await host.contextBreakdown(sessions.resolve(sessionId))
+        if (parts === undefined) throw rpcError(-32000, 'This chat has no context to break down yet')
+        return contextBreakdownOf(parts)
       }
       case 'display.status': {
         // Hermes 0.22's Agent's Screen is a profile's own Linux desktop (Xvnc +
