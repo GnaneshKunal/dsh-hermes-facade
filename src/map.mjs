@@ -170,12 +170,13 @@ export function summaryOf(item, workspace, state = {}) {
  * @param {number} [options.limit] client page size for older pages.
  * @param {number} [options.before] msg_before cursor (index of the current first message).
  * @param {number} [options.initial] size of the first page when no cursor is sent.
+ * @param {number} [options.max] largest page.
  * @returns {{messages: Array<object>, offset: number, truncated: boolean, total: number}} page.
  */
-export function pageMessages(messages, { limit = 50, before, initial = 200 } = {}) {
+export function pageMessages(messages, { limit = 50, before, initial = 200, max = 500 } = {}) {
   const windowMessages = Array.isArray(messages) ? messages : []
   const total = windowMessages.length
-  const pageSize = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, 500) : 50
+  const pageSize = Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, max) : 50
 
   if (Number.isSafeInteger(before) && before > 0) {
     const end = Math.min(before, total)
@@ -298,10 +299,12 @@ export function toolResultOf(data) {
  * anchored to the assistant message that issued each call.
  *
  * @param {Array<object>} events normalised events ({type, seq, time, data}).
- * @returns {{messages: Array<object>, toolCalls: Array<object>}} transcript.
+ * `positions[i]` is the index in `events` of the event that created `messages[i]`.
+ * @returns {{messages: Array<object>, toolCalls: Array<object>, positions: Array<number>}} transcript.
  */
 export function timelineOf(events) {
   const messages = []
+  const positions = []
   /** Persisted tool calls, snake_case, anchored by assistant message index. */
   const toolCalls = []
   /** callId -> persisted entry (one entry per call, first appearance wins). */
@@ -335,7 +338,9 @@ export function timelineOf(events) {
     if (typeof time === 'number' && Number.isFinite(time)) callTimes.set(entry, time > 1e12 ? time : time * 1000)
   }
 
-  for (const event of events) {
+  for (const [index, event] of events.entries()) {
+    // An event creates at most one message, so a new one belongs to the event before.
+    if (positions.length < messages.length) positions.push(index - 1)
     const data = event?.data ?? {}
     const timestamp = epochSeconds(event?.time)
     if (Number.isSafeInteger(event?.seq) && typeof event.time === 'number' && Number.isFinite(event.time)) {
@@ -450,7 +455,40 @@ export function timelineOf(events) {
       continue
     }
   }
-  return { messages, toolCalls }
+  if (positions.length < messages.length) positions.push(events.length - 1)
+  return { messages, toolCalls, positions }
+}
+
+/**
+ * Where to cut a session so a branch keeps its first `keepCount` messages.
+ *
+ * The two apps count differently. Legacy counts every transcript message;
+ * Hermes (`textOnly`) skips messages without text, such as a step that only
+ * calls tools. Both count within the window the facade serves.
+ *
+ * The cut keeps what belongs to the last kept message: through the end of its
+ * turn when it is the turn's last message, else through the end of its step, so
+ * its tool results come along. `messageSeq` is the message's own event.
+ * @param {Array<object>} events raw session events, oldest first.
+ * @param {number} keepCount messages to keep, at least 1.
+ * @param {{textOnly?: boolean}} [options] counting rule.
+ * @returns {{atSeq: number, messageSeq: number}|undefined} cut, or undefined when there is no such message.
+ */
+export function branchCutOf(events, keepCount, { textOnly = false } = {}) {
+  if (!Number.isSafeInteger(keepCount) || keepCount < 1) return undefined
+  const { messages, positions } = timelineOf(events)
+  let left = keepCount
+  const target = messages.findIndex(message => {
+    if (!textOnly || String(message.content ?? '').trim().length > 0) left -= 1
+    return left === 0
+  })
+  if (target < 0) return undefined
+  const messageSeq = events[positions[target]]?.seq
+  if (!Number.isSafeInteger(messageSeq)) return undefined
+  const following = events.slice(positions[target] + 1, positions[target + 1] ?? events.length)
+  const end = following.find(event => event?.type === 'turn/end')
+    ?? following.findLast(event => event?.type === 'step/end')
+  return { atSeq: Number.isSafeInteger(end?.seq) ? end.seq : messageSeq, messageSeq }
 }
 
 /**
