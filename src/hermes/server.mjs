@@ -637,6 +637,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
    * @returns {Promise<void>} resolves once sent.
    */
   async function announceSubagent(working, parentId) {
+    if (connections.size === 0) return
     let top = parentId
     if ((foreign?.idsOf(top) ?? []).length === 0) {
       const rows = new Map((await host.listSessions({ includeSubagent: true })).map(row => [row.sessionId, row]))

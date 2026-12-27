@@ -137,7 +137,7 @@ refusing it withdraws approvals silently.
 | `session.steer` | queues a mid-run message |
 | `session.delete` | permanent, through DSH 0.4's workspace registry; `4023` while the chat or a chat under it works, and for a chat used since DSH started, whose lock DSH 0.4 holds until it exits |
 | `session.context_breakdown` | system prompt, tools and conversation tokens from DSH's `contextBreakdown` projection; `context_files` is always empty |
-| `prompt.btw` | forks a `side` chat through DSH's session controller, sets it to the `read-only` preset, and asks it; the reply carries `task_id` and the answer (or the reason there is none) follows as `btw.complete`. Its approvals and questions are refused, and it is stopped after 5 minutes |
+| `prompt.btw` | forks a `side` chat through DSH's session controller, sets it to the `read-only` preset, and asks it; the reply carries `task_id` and the answer (or the reason there is none) follows as `btw.complete`. It may use only `read`, `grep`, `glob`, `read_image`, `web_search` and `web_fetch`; every other tool (shell, MCP, subagents, `message_agent`), approval and question is refused, and it is stopped after 5 minutes. DSH keeps the fork loaded, so its source can be deleted only after DSH restarts |
 | `subagent.list`, `subagent.tail` | the subagents working under the chat now, at any depth, and the last 16,000 characters one has said |
 | `subagent.interrupt`, `subagent.steer` | DSH's `subagents/interruptByUser` and `subagents/prompt`, only for a subagent working under that chat; otherwise `found: false` and `rejected` |
 | `subagent.roster` | working subagents per chat, for the session list; `background` is always 0 |

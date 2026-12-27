@@ -11,8 +11,9 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   2.6 lists them with their latest output, and can stop one or send it a message. The session
   list marks chats whose subagents are working.
 - **Side questions with `/btw` (Hermes listener).** The answer comes from a side copy of the
-  chat, so the chat itself is untouched, even mid-turn. The copy is read-only whatever access
-  the chat has, and requests for more are refused. Needs DSH 0.4.
+  chat, so the chat itself is untouched, even mid-turn. The copy can only read files and search,
+  whatever access the chat has. DSH keeps it loaded, so a chat asked a side question can be
+  deleted only after DSH restarts. Needs DSH 0.4.
 - **Delete a chat (both listeners).** Deleting is permanent and takes the chat's subagent and
   side chats with it, as in DSH. A chat that is working, or has a subagent working, is refused.
   So is one used since DSH started: DSH 0.4 keeps it open until it restarts.

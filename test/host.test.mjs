@@ -1751,9 +1751,10 @@ test('the context breakdown needs all three DSH counts', async () => {
  * @param {Array<object>} [options.sessions] session/list rows.
  * @param {object} [options.services] ctx services.
  * @param {string} [options.preset] preset the side chat reports.
+ * @param {Array<string>} [options.presets] presets DSH offers.
  * @returns {{host: object, calls: Array<Array>, ask: Function}} adapter, invocations, and approval/request.
  */
-function asideHost({ frames = [], sessions = [], services = {}, preset = 'read-only' } = {}) {
+function asideHost({ frames = [], sessions = [], services = {}, preset = 'read-only', presets = ['read-only', 'danger-full-access'] } = {}) {
   const calls = []
   const handlers = new Map()
   const host = createDshHost({
@@ -1762,6 +1763,7 @@ function asideHost({ frames = [], sessions = [], services = {}, preset = 'read-o
         async invoke({ namespace, method, args }) {
           calls.push([namespace + '/' + method, args])
           if (method === 'list') return { items: sessions }
+          if (method === 'catalog') return { options: presets.map(value => ({ value })) }
           if (method === 'projections') return { values: { permissions: { currentValue: preset } } }
           if (namespace === 'commands') return { result: { kind: 'success', text: '' }, kind: 'success' }
           return { accepted: true }
@@ -1783,7 +1785,7 @@ function asideHost({ frames = [], sessions = [], services = {}, preset = 'read-o
   return { host, calls, handlers }
 }
 
-test('a side question is asked with approvals refused, and its answer returned', async () => {
+test('a side question is asked, and its answer returned or its failure told', async () => {
   const end = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
   const says = text => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
   const { host, calls } = asideHost({ frames: [says('Looking.'), says(''), says('A walrus.'), end] })
@@ -1797,11 +1799,6 @@ test('a side question is asked with approvals refused, and its answer returned',
 
   const slow = asideHost()
   const waiting = slow.host.askAside('side', 'q', { timeoutMs: 60 })
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const approval = slow.handlers.get('approval/request')
-  assert.equal(await approval({ agent: { id: 'side' }, toolName: 'bash' }, async () => 'gui'), 'rejected')
-  assert.equal(await approval({ agent: { id: 'else' }, toolName: 'bash' }, async () => 'gui'), 'gui')
-  await assert.rejects(slow.handlers.get('user-questions/request')({ agent: { id: 'side' } }, async () => 'gui'), { code: 'ASK_CANCELLED' })
   await assert.rejects(waiting, /took too long/)
   assert.ok(slow.calls.some(([name]) => name === 'session/cancel'), 'an abandoned answer is stopped')
 })
@@ -1809,7 +1806,7 @@ test('a side question is asked with approvals refused, and its answer returned',
 test('a side chat drops what its source had standing, and is never used unless read-only', async () => {
   const appended = []
   const agent = { inbox: { clear: () => appended.push('inbox') }, session: { append: (type, data) => appended.push([type, data.operation ?? data.active ?? data.title]) } }
-  const projections = { plan: { active: true }, goal: { goal: { id: 'g', revision: 2 }, updatedAt: 1 } }
+  const projections = { todos: [{ status: 'pending' }], plan: { active: true }, goal: { goal: { id: 'g', revision: 2 }, updatedAt: 1 } }
   const sessionController = {
     async forkSession(sessionId, planner) {
       const plan = await planner({ header: { id: sessionId } })
@@ -1821,9 +1818,24 @@ test('a side chat drops what its source had standing, and is never used unless r
     },
   }
   const open = preset => asideHost({ services: { sessionController }, preset }).host.openAside('chat')
-  assert.equal(await open('read-only'), 'side')
-  assert.deepEqual(appended, ['inbox', ['session/title', 'Side question'], ['plan/mode', false], ['goal/change', 'clear']])
+  const { host, handlers } = asideHost({ services: { sessionController } })
+  assert.equal(await host.openAside('chat'), 'side')
+  assert.deepEqual(appended, ['inbox', ['session/title', 'Side question'], ['todo/write', undefined], ['plan/mode', false], ['goal/change', 'clear']])
+  // Asking is over here: the refusals outlive the answer, as the fork does.
+  const gate = (id, name) => handlers.get('tools/pre-execute')({ agent: { id }, name }, async () => 'next')
+  assert.equal(await gate('side', 'read'), 'next')
+  for (const name of ['bash', 'write', 'subagent', 'message_agent', 'mcp__github__merge']) assert.equal((await gate('side', name)).kind, 'deny', name)
+  assert.equal(await gate('chat', 'bash'), 'next')
+  const approval = handlers.get('approval/request')
+  assert.equal(await approval({ agent: { id: 'side' }, toolName: 'bash' }, async () => 'gui'), 'rejected')
+  assert.equal(await approval({ agent: { id: 'else' }, toolName: 'bash' }, async () => 'gui'), 'gui')
+  await assert.rejects(handlers.get('user-questions/request')({ agent: { id: 'side' } }, async () => 'gui'), { code: 'ASK_CANCELLED' })
+
   await assert.rejects(open('danger-full-access'), /still reports danger-full-access/)
+  let forks = 0
+  const without = asideHost({ presets: ['workspace-write'], services: { sessionController: { forkSession: async () => { forks += 1 } } } })
+  await assert.rejects(without.host.openAside('chat'), /read-only permission preset/)
+  assert.equal(forks, 0, 'nothing is left behind')
   await assert.rejects(asideHost().host.openAside('chat'), { code: 'unsupported' })
 })
 

@@ -61,7 +61,14 @@ async function packageDirs(root) {
  */
 const APPROVAL_GRANT = 'allowed-once'
 
-/** What a side chat is told before its question. Its access is read-only whatever the model makes of this. */
+/**
+ * The only tools a side question may use. The read-only preset covers files,
+ * but not the network, MCP tools, other chats, goals or schedules, and a job
+ * or subagent started here would outlive the answer.
+ */
+const ASIDE_TOOLS = new Set(['read', 'grep', 'glob', 'read_image', 'web_search', 'web_fetch'])
+
+/** What a side chat is told before its question. */
 const ASIDE_NOTE = 'This is a side question about the conversation so far. Answer it directly and briefly. '
   + 'Do not continue the earlier work and do not change anything.\n\n'
 
@@ -515,6 +522,10 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
 
   /** Side questions being answered. Nobody is shown their approvals or questions. */
   const asides = new Set()
+  const disposeAsideGate = ctx.on('tools/pre-execute', (exec, next) => {
+    if (!asides.has(String(exec?.agent?.id ?? '')) || ASIDE_TOOLS.has(exec.name)) return next()
+    return Promise.resolve({ kind: 'deny', reason: 'A side question can only read files and search. Answer from the conversation.' })
+  }, { prepend: true })
 
   // Approvals arrive as a cordis waterfall: prepending means we are asked
   // first, and calling next() hands the question back to the GUI.
@@ -2479,8 +2490,8 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
 
     /**
      * Open a side chat for one question: a fork of the chat as it stands, a
-     * running turn included, that cannot change files. The chat itself is left
-     * alone. What it had standing (queued input, a goal, plan mode) is dropped,
+     * running turn included, that can only read and search. The chat itself is
+     * left alone. What it had standing (queued input, todos, a goal, plan mode) is dropped,
      * as DSH's own side conversations do, so the fork only answers.
      * @param {string} sessionId chat.
      * @returns {Promise<string>} side chat id, for `askAside`.
@@ -2489,6 +2500,10 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
       const controller = ctx.get('sessionController')
       if (typeof controller?.forkSession !== 'function') {
         throw Object.assign(new Error('Side questions need DSH 0.4 or newer.'), { code: 'unsupported' })
+      }
+      // Checked first: a fork that cannot be made read-only would only be left behind.
+      if (!(await this.permissionCatalog()).presets.includes('read-only')) {
+        throw new Error('Side questions need the read-only permission preset, which this DSH does not have.')
       }
       const forked = await controller.forkSession(sessionId, source => {
         if (['subagent', 'side'].includes(source?.header?.origin)) throw new Error('A side chat cannot be asked a side question.')
@@ -2500,7 +2515,8 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
             agent.session.append('session/title', { title: 'Side question', messageSeqs: [], source: { kind: 'user' } })
           },
           afterPresetMount: (scope, agent) => {
-            const { plan, goal } = scope.sessionProjections.getProjections(agent.session, ['plan', 'goal']).values
+            const { todos, plan, goal } = scope.sessionProjections.getProjections(agent.session, ['todos', 'plan', 'goal']).values
+            if (todos?.length > 0) agent.session.append('todo/write', { todos: [] })
             if (plan?.active === true || plan?.pending === true) agent.session.append('plan/mode', { active: false })
             if (goal !== undefined && goal !== null) {
               agent.session.append('goal/change', {
@@ -2513,6 +2529,8 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
         }
       })
       const id = String(forked.sessionId)
+      // For good: the fork stays loaded in DSH after its answer.
+      asides.add(id)
       // Without this the fork would keep the chat's access, Full access included.
       await this.setSessionPermission(id, 'read-only')
       return id
@@ -2529,7 +2547,6 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
     async askAside(asideId, question, { timeoutMs = 5 * 60_000 } = {}) {
       const deadline = new AbortController()
       const timer = setTimeout(() => deadline.abort(), timeoutMs)
-      asides.add(asideId)
       let asked = false
       let ended = false
       let answer = ''
@@ -2557,7 +2574,6 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
         clearTimeout(timer)
         // Left running, it would go on spending tokens on an answer nobody gets.
         if (asked && !ended) await this.cancel(asideId).catch(() => {})
-        asides.delete(asideId)
       }
     },
 
@@ -2695,6 +2711,7 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
      */
     dispose() {
       disposeApproval?.()
+      disposeAsideGate?.()
       disposeQuestions?.()
       changeSources?.()
       changeSources = undefined
