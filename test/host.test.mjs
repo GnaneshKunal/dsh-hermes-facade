@@ -1682,7 +1682,7 @@ function hostWithRegistry(items, remove, loaded = []) {
       connection: { createPeer: () => ({}) },
       on: () => () => {},
       get: name => (name === 'workspaceRegistry' ? { deleteSession: remove ?? (async id => { deleted.push(id); return [id] }) }
-        : name === 'agents' ? { get: id => (loaded.includes(id) ? { id } : undefined) } : undefined),
+        : name === 'sessions' ? { get: id => (loaded.includes(id) ? { id } : undefined) } : undefined),
     },
     logger: { info() {}, warn() {} },
   })
@@ -1695,6 +1695,8 @@ test('deleting a chat refuses while it or any chat under it runs', async () => {
     { sessionId: 'child', parentSessionId: 'root', origin: 'subagent', running: running === 'child' },
     { sessionId: 'grandchild', parentSessionId: 'child', origin: 'subagent', running: running === 'grandchild' },
     { sessionId: 'other', running: true },
+    // Kept by DSH when its source is deleted, so it does not hold the delete up.
+    { sessionId: 'rewound', parentSessionId: 'root', origin: 'rewind', running: true },
   ]
   for (const busy of ['root', 'child', 'grandchild']) {
     const { host, deleted } = hostWithRegistry(rows(busy))
@@ -1726,8 +1728,8 @@ test('deleting a chat says why DSH could not', async () => {
   const named = name => async () => { throw Object.assign(new Error('raw'), { name }) }
   const reject = (name, expected) => assert.rejects(hostWithRegistry([], named(name)).host.deleteSession('s'), expected)
   await reject('WorkspaceSessionDeleteUnsupportedError', { code: 'unsupported' })
-  await reject('SessionAlreadyOwnedError', { code: 'busy' })
-  await reject('WorkspaceSessionReleaseTimeoutError', { code: 'busy' })
+  await reject('SessionAlreadyOwnedError', { code: 'stopped', message: /kept.*were stopped/ })
+  await reject('WorkspaceSessionReleaseTimeoutError', { code: 'stopped' })
   await reject('WorkspaceUnknownSessionError', /raw/)
   await assert.rejects(hostOver({}).deleteSession('s'), { code: 'unsupported' })
 })

@@ -361,6 +361,9 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
     return sessions.isDraft(sessionId) && sessions.resolve(sessionId) === sessionId
   }
 
+  /** Prompts between being accepted and their turn being live, as client ids. */
+  const submitting = []
+
   /**
    * Delete a chat for good, in DSH and in the draft map.
    * @param {string} sessionId client id.
@@ -368,10 +371,13 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
    */
   async function deleteChat(sessionId) {
     const backendId = sessions.resolve(sessionId)
+    // Asked before the draft check: a draft whose first prompt is on its way has
+    // no DSH session yet, but is about to get one.
+    if (submitting.some(id => sessions.resolve(id) === backendId)
+      || runner.isRunning(runner.keyOf(sessionId)) || foreign?.isActive(sessionId) === true) {
+      throw rpcError(4023, 'This chat is still working. Stop it first, then delete it.')
+    }
     if (!isUnpromoted(sessionId)) {
-      if (runner.isRunning(runner.keyOf(sessionId)) || foreign?.isActive(sessionId) === true) {
-        throw rpcError(4023, 'This chat is still working. Stop it first, then delete it.')
-      }
       const reply = await backend.call('POST', '/api/session/delete', { body: { session_id: backendId } })
       if (reply.json?.ok !== true) {
         // Hermex drops the message and reads 4023 as "open in another app, so
@@ -1139,6 +1145,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         if (text.trim().length === 0 && images.length === 0) throw rpcError(-32602, 'text required')
         // The first prompt is when a draft becomes a real DSH session, in the
         // folder the composer picked (or the host default when it picked none).
+        submitting.push(sessionId)
         try {
           try {
             await sessions.promote(sessionId)
@@ -1155,6 +1162,8 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
           // must still be there when it is sent again.
           attachedImages = [...attached, ...attachedImages]
           throw error
+        } finally {
+          submitting.splice(submitting.indexOf(sessionId), 1)
         }
       }
       case 'image.attach_bytes': {

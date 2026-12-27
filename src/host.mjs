@@ -2393,18 +2393,21 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
       const family = new Set([sessionId])
       for (let size = 0; size !== family.size;) {
         size = family.size
-        for (const row of rows) if (family.has(row?.parentSessionId)) family.add(row.sessionId)
+        for (const row of rows) {
+          // The chats DSH deletes along; a fork or rewind of this one stays.
+          if (['subagent', 'side'].includes(row?.origin) && family.has(row.parentSessionId)) family.add(row.sessionId)
+        }
       }
       if (rows.some(row => family.has(row?.sessionId) && row.running === true)) {
         refuse('busy', 'This chat is still working. Stop it first, then delete it.')
       }
-      // DSH 0.4 keeps a used chat's Agent, and with it the write lock, until it
+      // DSH 0.4 keeps a used chat loaded, and with it the write lock, until it
       // exits. A delete would fail on that lock, but only after DSH has already
       // dropped the chat's schedules and jobs, so it must not be started.
       // Subagents are different: DSH unloads those itself.
-      const agents = ctx.get('agents')
+      const loaded = id => ctx.get('sessions')?.get(id) !== undefined || ctx.get('agents')?.get(id) !== undefined
       const subagents = new Set(rows.filter(row => row?.origin === 'subagent').map(row => row.sessionId))
-      if ([...family].some(id => !subagents.has(id) && agents?.get(id) !== undefined)) {
+      if ([...family].some(id => !subagents.has(id) && loaded(id))) {
         refuse('loaded', 'DSH keeps a chat open once it is used, so nothing was deleted. Restart DSH, then delete it.')
       }
       try {
@@ -2413,14 +2416,15 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
         const name = String(error?.name ?? '')
         if (name === 'WorkspaceSessionDeleteUnsupportedError') refuse('unsupported', 'The session storage DSH uses here cannot delete chats.')
         if (name === 'SessionAlreadyOwnedError' || name === 'WorkspaceSessionReleaseTimeoutError') {
-          refuse('busy', 'Another program is using this chat, so nothing was deleted.')
+          // DSH stops the chat before it takes the lock, so this is not "nothing happened".
+          refuse('stopped', 'Another program is using this chat, so it was kept, but its scheduled tasks and background jobs were stopped.')
         }
         throw error
       } finally {
         workspaceCache = undefined
         workspaceCacheAt = 0
       }
-      sessionGrants.delete(sessionId)
+      for (const id of family) sessionGrants.delete(id)
     },
 
     /**

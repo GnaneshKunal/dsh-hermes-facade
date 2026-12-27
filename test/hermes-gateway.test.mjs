@@ -5119,6 +5119,24 @@ test('session.delete refuses a busy chat with the code Hermex reads as "nothing 
   })
 })
 
+test('a chat whose first prompt is starting is not deleted, only to come back', async () => {
+  await withChat(async ({ host, socket, newChat }) => {
+    const { ensureSession } = host
+    let entered = false
+    host.ensureSession = async function (...args) {
+      entered = true
+      await new Promise(resolve => setTimeout(resolve, 300))
+      return ensureSession.apply(this, args)
+    }
+    const draft = await newChat()
+    const submitted = socket.call('prompt.submit', { session_id: draft, text: 'hello' })
+    await waitUntil(() => entered, 'the chat was not being created')
+    assert.equal((await socket.call('session.delete', { session_id: draft })).error?.code, 4023)
+    assert.equal((await submitted).error, undefined)
+    await waitUntil(() => eventsOf(socket, 'message.complete', draft).length > 0, 'the turn did not end', 8000)
+  })
+})
+
 test('a deleted chat is not followed again', async () => {
   await withChat(async ({ host, socket }) => {
     const { follow } = host
