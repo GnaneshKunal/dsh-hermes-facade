@@ -467,7 +467,10 @@ test('session actions answer instead of 404ing', async t => {
   assert.equal((await (await post('/api/session/pin', { session_id: id, pinned: true })).json()).ok, true)
   assert.equal((await (await post('/api/session/archive', { session_id: id, archived: true })).json()).ok, true)
 
-  const forked = await (await post('/api/session/branch', { session_id: id, keep_count: 1 })).json()
+  const gone = await (await post('/api/session/branch', { session_id: id, keep_count: 1 })).json()
+  assert.equal(gone.ok, false)
+  assert.match(gone.error, /no longer in this chat/)
+  const forked = await (await post('/api/session/branch', { session_id: id })).json()
   assert.equal(forked.ok, true)
   assert.equal(typeof forked.session_id, 'string')
 

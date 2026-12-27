@@ -1041,7 +1041,7 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         const sessionId = String(p.session_id ?? '')
         if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
         const reply = await backend.call('POST', '/api/session/branch', {
-          body: { session_id: sessions.resolve(sessionId), ...(Number.isSafeInteger(p.count) ? { keep_count: p.count } : {}) },
+          body: { session_id: sessions.resolve(sessionId), ...(Number.isSafeInteger(p.count) ? { keep_count: p.count, text_only: true } : {}) },
         })
         if (reply.json?.ok !== true) throw rpcError(-32000, reply.json?.error ?? 'Branch refused')
         const created = String(reply.json.session_id ?? '')

@@ -16,7 +16,7 @@ import { COOKIE_NAME, createAuth, safeEqual } from './auth.mjs'
 import { CronRefusal, cancelPlanOf, checkCatchUp, deliveryTargetsOf, jobOf, parseTiming, runsOf, stopReasonOf } from './cron.mjs'
 import { exportFilename, exportFormat, renderExport } from './exporter.mjs'
 import { clip, createRequestLog } from './log.mjs'
-import { detailOf, epochSeconds, normaliseEvent, pageMessages, summaryOf, timelineOf, toolImageOf, turnOutcomeOf } from './map.mjs'
+import { branchCutOf, detailOf, epochSeconds, normaliseEvent, pageMessages, summaryOf, timelineOf, toolImageOf, turnOutcomeOf } from './map.mjs'
 import { openSse } from './sse.mjs'
 import { createStreamRegistry } from './streams.mjs'
 
@@ -1007,7 +1007,9 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
           return
         }
         const timeline = timelineOf(snapshot.events)
-        const page = pageMessages(timeline.messages, { limit, before, initial: historyPage })
+        // The Hermes listener asks for the whole window: its client counts
+        // messages from the first one it has, and a branch counts from here.
+        const page = pageMessages(timeline.messages, { limit, before, initial: historyPage, max: Math.max(500, historyWindow) })
         const visibility = await sessionVisibility()
         const detail = detailOf(
           item ?? { sessionId },
@@ -1290,7 +1292,19 @@ export function createFacadeServer({ config, host, logger = console, auth }) {
         const sessionId = String(body.session_id ?? '')
         if (!sessionId) { sendJson(res, 400, { ok: false, error: 'session_id required' }); return }
         try {
-          const forked = await host.forkSession({ sessionId, keepCount: body.keep_count })
+          let cut
+          if (body.keep_count !== undefined && body.keep_count !== null) {
+            // The count is a position in the transcript this server served, so
+            // it is resolved over the same window. A count that names no message
+            // is refused: branching somewhere else would look like it worked.
+            const snapshot = await host.readSession(sessionId, { maxMessages: historyWindow })
+            cut = branchCutOf(snapshot.events, body.keep_count, { textOnly: body.text_only === true })
+            if (cut === undefined) {
+              sendJson(res, 200, { ok: false, error: 'That message is no longer in this chat. Reload it and try again.' })
+              return
+            }
+          }
+          const forked = await host.forkSession({ sessionId, ...cut })
           sendJson(res, 200, { ok: true, session_id: forked.sessionId ?? null })
         } catch (error) {
           // A session with no completed turn cannot be forked: say so, do not 500.

@@ -9,7 +9,7 @@ function assistantWith(messages) {
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { detailOf, epochSeconds, messagesOf, modelOf, modelProviderOf, normaliseEvent, pageMessages, summaryOf, textOf, timelineOf, turnOutcomeOf } from '../src/map.mjs'
+import { branchCutOf, detailOf, epochSeconds, messagesOf, modelOf, modelProviderOf, normaliseEvent, pageMessages, summaryOf, textOf, timelineOf, turnOutcomeOf } from '../src/map.mjs'
 
 test('epochSeconds converts milliseconds and leaves seconds alone', () => {
   assert.equal(epochSeconds(1700000000000), 1700000000)
@@ -357,4 +357,49 @@ test('turn/end names every other non-success reason', () => {
   const unknown = turnOutcomeOf({ kind: 'quota-exceeded' })
   assert.equal(unknown.status, 'failed')
   assert.match(unknown.message, /quota-exceeded/)
+})
+
+/**
+ * Two finished turns: a prompt answered after one tool call, then a plain one.
+ * @returns {Array<object>} raw events, seq equal to index.
+ */
+function branchEvents() {
+  const text = value => [{ type: 'text', text: value }]
+  return [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: text('first') } },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }] } } },
+    { type: 'tool/call', data: { callId: 'c1', name: 'read', arguments: '{}' } },
+    { type: 'tool/result', data: { callId: 'c1', content: text('ok') } },
+    { type: 'step/end', data: {} },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { content: text('first answer') } } },
+    { type: 'step/end', data: {} },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: text('second') } },
+    { type: 'step/start', data: {} },
+    { type: 'assistant/message', data: { message: { content: text('second answer') } } },
+    { type: 'step/end', data: {} },
+    { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } },
+  ].map((event, seq) => ({ ...event, seq, time: 1700000000000 + seq }))
+}
+
+test('branchCutOf cuts after the message the count names', () => {
+  const events = branchEvents()
+  // A prompt alone, a tool step with its result, the whole first turn, the last turn.
+  assert.deepEqual([1, 2, 3, 4, 5].map(count => branchCutOf(events, count)?.atSeq), [1, 6, 10, 12, 16])
+  // The Hermes app does not count the step that only calls a tool.
+  assert.deepEqual([1, 2, 3, 4].map(count => branchCutOf(events, count, { textOnly: true })?.atSeq), [1, 10, 12, 16])
+  assert.deepEqual(branchCutOf(events, 3), { atSeq: 10, messageSeq: 8 })
+})
+
+test('branchCutOf refuses a count that names no message', () => {
+  for (const count of [0, -1, 6, 1.5, '2', NaN]) assert.equal(branchCutOf(branchEvents(), count), undefined, String(count))
+  assert.equal(branchCutOf([], 1), undefined)
+})
+
+test('branchCutOf finds its message in a window that does not start at event 0', () => {
+  assert.equal(branchCutOf(branchEvents().slice(11), 1)?.atSeq, 12)
 })

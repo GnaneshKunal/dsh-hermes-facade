@@ -12,6 +12,18 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   `run_code` program. Only files the app may download are offered. Screenshots and other images
   DSH keeps only as attachments are not shown yet.
 
+### Fixed
+
+- **Search finds message text again on DSH 0.4.** DSH 0.4 replaced `session/search` with the
+  streamed `session/searchStream`, so search matched only titles and ids, with nothing but a
+  log line to show for it. The new endpoint is used, and the old one on DSH 0.3 and older. A
+  search still running after 5 seconds answers with what it has found.
+- **Branching from a message keeps the chat up to that message.** The app's message count was
+  sent to DSH in a field it ignores, so every branch started from the latest finished turn. The
+  count is now resolved to the DSH event to cut at, and one that names no message is refused.
+- **Tests check the facade's calls against the installed DSH**, so a method DSH removes or an
+  argument it ignores fails them. They are skipped where DSH is not installed, as in CI.
+
 ## [0.5.1] - 2026-12-19
 
 ### Fixed

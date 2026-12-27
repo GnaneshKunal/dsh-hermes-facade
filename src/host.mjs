@@ -82,6 +82,9 @@ export function approvalDecision(choice) {
   }
 }
 
+/** How long a content search may run before it answers with what it has. */
+const SEARCH_DEADLINE_MS = 5_000
+
 /** How long a model catalog read is reused before asking the host again. */
 const CATALOG_TTL_MS = 15 * 1000
 
@@ -980,19 +983,59 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
 
     /**
      * Search visible session content without resuming an agent.
+     *
+     * DSH 0.4 replaced the unary `session/search` with the `session/searchStream`
+     * stream: `matches` batches, then one `done`. The stream is tried first; a
+     * host that cannot open it (0.3 and older) is asked the old way. A search
+     * still running at the deadline answers with what it has found.
      * @param {string} query literal message-content query.
      * @returns {Promise<{items: Array<{sessionId: string, snippet: string}>, hasMore: boolean}>} hits.
      */
     async searchSessions(query) {
-      const value = await invoke('session', 'search', { request: { query: String(query ?? '') } })
+      const text = String(query ?? '')
+      const found = []
+      let hasMore = false
+      const deadline = AbortSignal.timeout(SEARCH_DEADLINE_MS)
+      let stream
+      try {
+        stream = await gateway.stream({
+          namespace: 'session',
+          method: 'searchStream',
+          peer,
+          signal: deadline,
+          // The old endpoint returned archived chats too; the server filters them.
+          args: { request: { query: text, archived: 'include' } },
+        })
+      } catch (error) {
+        let value
+        try {
+          value = await invoke('session', 'search', { request: { query: text } })
+        } catch {
+          // Neither works: the current endpoint's reason is the useful one.
+          throw error
+        }
+        found.push(...(Array.isArray(value?.items) ? value.items : []))
+        hasMore = value?.hasMore === true
+      }
+      if (stream !== undefined) {
+        try {
+          for await (const frame of stream) {
+            if (frame?.type === 'matches' && Array.isArray(frame.items)) found.push(...frame.items)
+            if (frame?.type === 'done') { hasMore = frame.hasMore === true; break }
+          }
+        } catch (error) {
+          if (!deadline.aborted) throw error
+          hasMore = true
+        }
+      }
       return {
-        items: (Array.isArray(value?.items) ? value.items : [])
+        items: found
           .filter(item => typeof item?.sessionId === 'string' && item.sessionId.length > 0)
           .map(item => ({
             sessionId: item.sessionId,
             snippet: typeof item.snippet === 'string' ? item.snippet : '',
           })),
-        hasMore: value?.hasMore === true,
+        hasMore,
       }
     },
 
@@ -2316,13 +2359,23 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
      * Fork a session from its own history (Hermex calls this "branch").
      * @param {object} input input.
      * @param {string} input.sessionId session id.
-     * @param {number} [input.keepCount] messages to keep.
+     * @param {number} [input.atSeq] last event the branch keeps; omitted, DSH takes the latest completed turn.
+     * @param {number} [input.messageSeq] cut to use when DSH has not stored `atSeq`.
      * @returns {Promise<{ok: boolean, sessionId?: string}>} outcome.
      */
-    async forkSession({ sessionId, keepCount }) {
-      const value = await invoke('session', 'fork', {
-        request: { sessionId, ...(Number.isSafeInteger(keepCount) ? { keepCount } : {}) },
+    async forkSession({ sessionId, atSeq, messageSeq }) {
+      const fork = seq => invoke('session', 'fork', {
+        request: { sessionId, ...(Number.isSafeInteger(seq) ? { atSeq: seq } : {}) },
       })
+      let value
+      try {
+        value = await fork(atSeq)
+      } catch (error) {
+        // Reading a chat whose host crashed mid-turn shows a turn end DSH has
+        // not stored, and DSH cuts only at stored events.
+        if (error?.code !== 'session/fork-unavailable' || !Number.isSafeInteger(messageSeq) || messageSeq === atSeq) throw error
+        value = await fork(messageSeq)
+      }
       const created = typeof value?.sessionId === 'string' ? value.sessionId : undefined
       return { ok: true, ...(created === undefined ? {} : { sessionId: created }) }
     },
