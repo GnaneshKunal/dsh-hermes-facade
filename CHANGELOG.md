@@ -7,6 +7,12 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 
 ### Added
 
+- **Watch, stop and steer subagents (Hermes listener).** While a chat's subagents work, Hermex
+  2.6 lists them with their latest output, and can stop one or send it a message. The session
+  list marks chats whose subagents are working.
+- **Side questions with `/btw` (Hermes listener).** The answer comes from a side copy of the
+  chat, so the chat itself is untouched, even mid-turn. The copy is read-only whatever access
+  the chat has, and requests for more are refused. Needs DSH 0.4.
 - **Delete a chat (both listeners).** Deleting is permanent and takes the chat's subagent and
   side chats with it, as in DSH. A chat that is working, or has a subagent working, is refused.
   So is one used since DSH started: DSH 0.4 keeps it open until it restarts.
@@ -23,6 +29,10 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
   stream files over 64 MiB from disk where they answered `413 File too large`. The folder and
   credential-file checks are the same, and the opened file is checked again before a byte is
   sent.
+
+### Changed
+
+- **Side chats are left out of the chat list**, as in DSH's own sidebar.
 
 ### Fixed
 

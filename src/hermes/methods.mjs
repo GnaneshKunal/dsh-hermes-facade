@@ -15,7 +15,7 @@ import { mkdir, realpath, writeFile } from 'node:fs/promises'
 import { basename, extname, join, sep } from 'node:path'
 
 import { approvalInfoOf, ASK_PRESET, AUTO_PRESET, FULL_ACCESS_PRESET, presetForMode, readPreset } from './approvals.mjs'
-import { commandsOf, contextBreakdownOf, controlOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
+import { commandsOf, contextBreakdownOf, controlOf, subagentRowOf, HOST_GOAL_COMMAND, modelOptionsOf, resumeReplyOf, sessionRowOf } from './shapes.mjs'
 import { SpeechError, VOICE_COMMAND } from './speech.mjs'
 import { FastUnavailable, OPENROUTER_PLUS_HINT } from './fast.mjs'
 
@@ -212,6 +212,9 @@ function projectOf(workspace) {
     isNoProject: false,
   }
 }
+
+/** Characters of a subagent's output one read returns; the client shows 16 KiB. */
+const SUBAGENT_TAIL = 16_000
 
 /**
  * Create the method table.
@@ -1537,6 +1540,61 @@ export function createMethods({ backend, hub, runner, requests, sessions, upload
         const read = controlOf(await host.sessionGoal(sessions.resolve(sessionId)))
         completeControl(read.control)
         return read
+      }
+      case 'prompt.btw': {
+        // Hermex's /btw: a question beside the chat. The reply names a task and
+        // the answer follows as `btw.complete`; the chat never sees either.
+        if (typeof host?.openAside !== 'function') throw rpcError(-32601, 'prompt.btw is not available on this host')
+        const sessionId = String(p.session_id ?? '')
+        const question = String(p.text ?? '').trim()
+        if (sessionId.length === 0 || question.length === 0) throw rpcError(-32602, 'session_id and text required')
+        if (isUnpromoted(sessionId)) throw rpcError(-32000, 'Send this chat a message before asking a side question')
+        const asideId = await host.openAside(sessions.resolve(sessionId))
+          .catch(error => { throw rpcError(-32000, String(error?.message ?? error)) })
+        // The client has no failure state for an answer, so a failure is the text.
+        void host.askAside(asideId, question).catch(error => String(error?.message ?? error)).then(text => {
+          hub.publish('btw.complete', { task_id: asideId, text }, sessionId)
+        })
+        return { status: 'running', task_id: asideId }
+      }
+      case 'subagent.roster': {
+        if (typeof host?.subagentCounts !== 'function') throw rpcError(-32601, 'subagent.roster is not available on this host')
+        const profile = profileParam(p.profile)
+        const counts = [...await host.subagentCounts()].filter(([id]) => sessions.profileOf(id) === profile)
+        return { sessions: counts.map(([id, subagents]) => ({ session_id: id, subagents, background: 0 })) }
+      }
+      case 'subagent.list':
+      case 'subagent.tail':
+      case 'subagent.interrupt':
+      case 'subagent.steer': {
+        if (typeof host?.runningSubagents !== 'function') throw rpcError(-32601, method + ' is not available on this host')
+        const sessionId = String(p.session_id ?? '')
+        if (sessionId.length === 0) throw rpcError(-32602, 'session_id required')
+        const root = sessions.resolve(sessionId)
+        const workers = isUnpromoted(sessionId) ? [] : await host.runningSubagents(root).catch(error => {
+          throw rpcError(error?.code === 'unsupported' ? -32601 : -32000, String(error?.message ?? error))
+        })
+        if (method === 'subagent.list') return { subagents: workers.map(worker => subagentRowOf(worker, root)) }
+        const id = String(p.subagent_id ?? '')
+        if (id.length === 0) throw rpcError(-32602, 'subagent_id required')
+        // Only a worker of this chat, and only while it works.
+        const worker = workers.find(candidate => candidate.id === id)
+        if (method === 'subagent.tail') {
+          const text = worker === undefined ? '' : await host.subagentTail(worker)
+          return { subagent_id: id, available: text.length > 0, text: text.slice(-SUBAGENT_TAIL), truncated: text.length > SUBAGENT_TAIL }
+        }
+        if (method === 'subagent.interrupt') {
+          if (worker !== undefined) await host.interruptSubagent(id)
+          return { subagent_id: id, found: worker !== undefined }
+        }
+        const text = String(p.text ?? '').trim()
+        if (text.length === 0) throw rpcError(-32602, 'text required')
+        // A one-shot worker takes no messages, and DSH says so by refusing.
+        const status = worker === undefined ? 'rejected' : await host.steerSubagent(id, text).then(() => 'queued', error => {
+          logger.info?.('hermes-gateway: DSH refused to steer a subagent: ' + String(error?.message ?? error))
+          return 'rejected'
+        })
+        return { subagent_id: id, status }
       }
       case 'session.context_breakdown': {
         const sessionId = String(p.session_id ?? '')

@@ -6,6 +6,7 @@
 
 import { approvalInfoOf } from './approvals.mjs'
 import { PROFILE_NAME, TERMINAL_BACKEND } from './protocol.mjs'
+import { epochSeconds } from '../map.mjs'
 
 /**
  * One session row for GET /api/sessions and session.list.
@@ -331,3 +332,23 @@ export function controlOf(projection) {
   }
 }
 
+
+/**
+ * One working subagent as Hermex's delegated-work list reads it
+ * (`HermesDelegatedWork.swift`). A row without `started_at` cannot be stopped
+ * or steered from the app, and the time is part of the row's identity, so it is
+ * the creation time, which does not change.
+ * @param {{id: string, parentId: string, depth: number, label: string, createdAt: number}} worker host row.
+ * @param {string} root DSH id of the chat, which the app does not list as a parent.
+ * @returns {object} row.
+ */
+export function subagentRowOf(worker, root) {
+  return {
+    subagent_id: worker.id,
+    parent_id: worker.parentId === root ? null : worker.parentId,
+    depth: Math.max(0, worker.depth - 1),
+    goal: worker.label,
+    started_at: epochSeconds(worker.createdAt),
+    status: 'running',
+  }
+}

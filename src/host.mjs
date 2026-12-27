@@ -14,6 +14,7 @@ import { open, readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, join } from 'node:path'
 import { DEFAULT_INTERACTION_TIMEOUT_MS } from './config.mjs'
+import { textOf, turnOutcomeOf } from './map.mjs'
 
 /**
  * A host-local day key (`YYYY-MM-DD`), the calendar dsh-cost-meter writes.
@@ -59,6 +60,10 @@ async function packageDirs(root) {
  * "allowed-once is the only grant").
  */
 const APPROVAL_GRANT = 'allowed-once'
+
+/** What a side chat is told before its question. Its access is read-only whatever the model makes of this. */
+const ASIDE_NOTE = 'This is a side question about the conversation so far. Answer it directly and briefly. '
+  + 'Do not continue the earlier work and do not change anything.\n\n'
 
 /**
  * Translate the app's four-way approval choice onto the DSH outcome vocabulary.
@@ -508,6 +513,9 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
     sessionGrants.set(sessionId, tools)
   }
 
+  /** Side questions being answered. Nobody is shown their approvals or questions. */
+  const asides = new Set()
+
   // Approvals arrive as a cordis waterfall: prepending means we are asked
   // first, and calling next() hands the question back to the GUI.
   const disposeApproval = ctx.on('approval/request', (request, next) => {
@@ -518,6 +526,7 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
     // as facade-side standing grants and replayed as 'allowed-once' here. The
     // choice is therefore not collapsed into a one-shot answer: later asks for
     // the same tool are answered without showing the card again.
+    if (asides.has(sessionId)) return Promise.resolve('rejected')
     if (sessionId.length > 0 && standingGrant(sessionId, toolName)) return Promise.resolve(APPROVAL_GRANT)
     if (!sessionId || !hasStreamClient(sessionId)) {
       // No phone attached: the GUI answers, and any card left from an earlier
@@ -594,6 +603,9 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
 
   const disposeQuestions = ctx.on('user-questions/request', (request, next) => {
     const sessionId = String(request?.agent?.id ?? '')
+    if (asides.has(sessionId)) {
+      return Promise.reject(Object.assign(new Error('a side question cannot ask back'), { name: 'UserQuestionError', code: 'ASK_CANCELLED' }))
+    }
     if (!sessionId || !hasStreamClient(sessionId)) return next()
     const clarifyId = String(request?.id ?? randomUUID())
     const first = Array.isArray(request?.questions) ? request.questions[0] : undefined
@@ -737,16 +749,18 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
      * List sessions.
      * @param {object} [options] options.
      * @param {boolean} [options.includeSubagent] keep runner-owned subagent rows
-     *   (their tokens are real usage; they are hidden from the chat list only).
+     *   and side chats (their tokens are real usage; they are hidden from the
+     *   chat list only).
      * @returns {Promise<Array<object>>} rows.
      */
     async listSessions({ includeSubagent = false } = {}) {
       const value = await invoke('session', 'list', { _request: {} })
       // DSH subagent sessions are runner-owned and only addressable through
       // their durable parent; a plain chat row would fail when opened. Hide
-      // them from the chat list; usage analytics reads them explicitly.
+      // them from the chat list; usage analytics reads them explicitly. A side
+      // chat belongs to its source, and DSH's own sidebar leaves it out too.
       return (Array.isArray(value?.items) ? value.items : [])
-        .filter(item => includeSubagent || item?.origin !== 'subagent')
+        .filter(item => includeSubagent || !['subagent', 'side'].includes(item?.origin))
     },
     /**
      * List the user-invocable skills for the newest session. DSH's catalog is
@@ -1233,7 +1247,7 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
           signal: controller.signal,
           args: {
             request: {
-              address: { kind: 'session', sessionId },
+              address: options.address ?? { kind: 'session', sessionId },
               // assistantStream is a const-true field in the host schema: sending
               // false fails strict boundary validation, so omit it instead.
               ...(Number.isSafeInteger(options.maxMessages) ? { maxMessages: options.maxMessages } : {}),
@@ -2374,6 +2388,177 @@ export function createDshHost({ ctx, logger = console, interactionTimeoutMs = DE
       workspaceCache = undefined
       workspaceCacheAt = 0
       return { ok: true }
+    },
+
+    /**
+     * The subagents working for a session now, at any depth.
+     * @param {string} sessionId session id.
+     * @returns {Promise<Array<{id: string, parentId: string, depth: number, label: string, mode: string, createdAt: number}>>} running ones, parents first.
+     */
+    async runningSubagents(sessionId) {
+      const subagents = ctx.get('subagents')
+      if (typeof subagents?.listDescendants !== 'function') {
+        throw Object.assign(new Error('This DSH cannot list subagents.'), { code: 'unsupported' })
+      }
+      const running = new Set((await this.listSessions({ includeSubagent: true })).filter(row => row?.running === true).map(row => row.sessionId))
+      const rows = running.size === 0 ? [] : await subagents.listDescendants(sessionId)
+      return rows.filter(row => row?.kind === 'child' && running.has(row.id)).map(row => ({
+        id: String(row.id), parentId: String(row.parentId), depth: row.depth, mode: row.mode,
+        // DSH leaves the time out of this listing; a working subagent is loaded.
+        createdAt: ctx.get('sessions')?.get(row.id)?.header?.createdAt,
+        label: String(row.label ?? row.name ?? ''),
+      }))
+    },
+
+    /**
+     * How many subagents work under each chat now.
+     * @returns {Promise<Map<string, number>>} top chat id -> count.
+     */
+    async subagentCounts() {
+      const rows = new Map((await this.listSessions({ includeSubagent: true })).map(row => [row.sessionId, row]))
+      const counts = new Map()
+      for (const row of rows.values()) {
+        if (row.origin !== 'subagent' || row.running !== true) continue
+        let top = row
+        for (const seen = new Set(); top?.origin === 'subagent' && !seen.has(top.sessionId);) {
+          seen.add(top.sessionId)
+          top = rows.get(top.parentSessionId)
+        }
+        if (top !== undefined && top.origin !== 'subagent') counts.set(top.sessionId, (counts.get(top.sessionId) ?? 0) + 1)
+      }
+      return counts
+    },
+
+    /**
+     * What a subagent has said so far.
+     * @param {{id: string, parentId: string, mode: string}} child row of `runningSubagents`.
+     * @returns {Promise<string>} its latest messages, oldest first.
+     */
+    async subagentTail({ id, parentId, mode }) {
+      const { events } = await this.readSession(id, {
+        maxMessages: 20,
+        address: { kind: 'subagent', parentSessionId: parentId, childSessionId: id, mode },
+      })
+      return events.filter(event => event.type === 'assistant/message')
+        .map(event => textOf(event.data?.message?.content).trim()).filter(Boolean).join('\n\n')
+    },
+
+    /**
+     * Stop one subagent. DSH accepts the request; the stop follows.
+     * @param {string} childSessionId subagent session id.
+     * @returns {Promise<void>} resolves once accepted.
+     */
+    async interruptSubagent(childSessionId) {
+      await invoke('subagents', 'interruptByUser', { childSessionId })
+    },
+
+    /**
+     * Send a working subagent a message it reads at its next step.
+     * @param {string} childSessionId subagent session id.
+     * @param {string} text message.
+     * @returns {Promise<void>} resolves once its inbox has it.
+     */
+    async steerSubagent(childSessionId, text) {
+      await invoke('subagents', 'prompt', {
+        request: { requestId: randomUUID(), childSessionId, delivery: 'steer', content: [{ type: 'text', text }] },
+      })
+    },
+
+    /**
+     * Hear when a subagent starts or stops working. DSH's own `subagent/end`
+     * comes later: a subagent that can be talked to stays loaded when it is done.
+     * @param {(working: boolean, parentSessionId: string) => void} listener listener.
+     * @returns {() => void} disposer.
+     */
+    onSubagent(listener) {
+      return ctx.on('agent/status', ({ agent, status }) => {
+        const header = agent?.session?.header
+        if (header?.origin === 'subagent') listener(status === 'running', String(header.parentSession ?? ''))
+      })
+    },
+
+    /**
+     * Open a side chat for one question: a fork of the chat as it stands, a
+     * running turn included, that cannot change files. The chat itself is left
+     * alone. What it had standing (queued input, a goal, plan mode) is dropped,
+     * as DSH's own side conversations do, so the fork only answers.
+     * @param {string} sessionId chat.
+     * @returns {Promise<string>} side chat id, for `askAside`.
+     */
+    async openAside(sessionId) {
+      const controller = ctx.get('sessionController')
+      if (typeof controller?.forkSession !== 'function') {
+        throw Object.assign(new Error('Side questions need DSH 0.4 or newer.'), { code: 'unsupported' })
+      }
+      const forked = await controller.forkSession(sessionId, source => {
+        if (['subagent', 'side'].includes(source?.header?.origin)) throw new Error('A side chat cannot be asked a side question.')
+        return {
+          cut: { kind: 'latest-started' },
+          meta: { origin: 'side', parentSession: sessionId },
+          beforePresetMount: (_scope, agent) => {
+            agent.inbox.clear()
+            agent.session.append('session/title', { title: 'Side question', messageSeqs: [], source: { kind: 'user' } })
+          },
+          afterPresetMount: (scope, agent) => {
+            const { plan, goal } = scope.sessionProjections.getProjections(agent.session, ['plan', 'goal']).values
+            if (plan?.active === true || plan?.pending === true) agent.session.append('plan/mode', { active: false })
+            if (goal !== undefined && goal !== null) {
+              agent.session.append('goal/change', {
+                kind: 'goal/change', version: 1, operation: 'clear',
+                cleared: { id: goal.goal.id, revision: goal.goal.revision + 1 },
+                clearedAt: Math.max(Date.now(), goal.updatedAt),
+              })
+            }
+          },
+        }
+      })
+      const id = String(forked.sessionId)
+      // Without this the fork would keep the chat's access, Full access included.
+      await this.setSessionPermission(id, 'read-only')
+      return id
+    },
+
+    /**
+     * Ask a side chat its question and wait for the answer.
+     * @param {string} asideId id from `openAside`.
+     * @param {string} question question.
+     * @param {object} [options] options.
+     * @param {number} [options.timeoutMs] how long it may take.
+     * @returns {Promise<string>} the answer.
+     */
+    async askAside(asideId, question, { timeoutMs = 5 * 60_000 } = {}) {
+      const deadline = new AbortController()
+      const timer = setTimeout(() => deadline.abort(), timeoutMs)
+      asides.add(asideId)
+      let asked = false
+      let ended = false
+      let answer = ''
+      try {
+        for await (const frame of this.follow(asideId, { signal: deadline.signal, maxMessages: 1 })) {
+          if (!asked) {
+            // The opening snapshot is the history; every later frame is the answer.
+            asked = true
+            await this.prompt({ sessionId: asideId, text: ASIDE_NOTE + question })
+          }
+          const event = frame?.type === 'event' ? frame.event : undefined
+          if (event?.type === 'assistant/message') answer = textOf(event.data?.message?.content).trim() || answer
+          if (event?.type !== 'turn/end') continue
+          ended = true
+          const outcome = turnOutcomeOf(event.data?.reason)
+          if (outcome.status !== 'completed') throw new Error(outcome.message ?? 'The side question was stopped.')
+          if (answer.length === 0) throw new Error('The model gave no answer.')
+          return answer
+        }
+        throw new Error('DSH closed the side chat.')
+      } catch (error) {
+        if (deadline.signal.aborted) throw new Error('The side question took too long.')
+        throw error
+      } finally {
+        clearTimeout(timer)
+        // Left running, it would go on spending tokens on an answer nobody gets.
+        if (asked && !ended) await this.cancel(asideId).catch(() => {})
+        asides.delete(asideId)
+      }
     },
 
     /**

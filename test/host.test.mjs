@@ -1743,3 +1743,110 @@ test('the context breakdown needs all three DSH counts', async () => {
   assert.equal(await over({ contextBreakdown: { systemTokens: 1 } }), undefined)
   assert.equal(await over({}), undefined)
 })
+
+/**
+ * A host over a fake DSH that can fork and run a side chat.
+ * @param {object} [options] options.
+ * @param {Array<object>} [options.frames] frames `session/follow` yields after its snapshot.
+ * @param {Array<object>} [options.sessions] session/list rows.
+ * @param {object} [options.services] ctx services.
+ * @param {string} [options.preset] preset the side chat reports.
+ * @returns {{host: object, calls: Array<Array>, ask: Function}} adapter, invocations, and approval/request.
+ */
+function asideHost({ frames = [], sessions = [], services = {}, preset = 'read-only' } = {}) {
+  const calls = []
+  const handlers = new Map()
+  const host = createDshHost({
+    ctx: {
+      typertGateway: {
+        async invoke({ namespace, method, args }) {
+          calls.push([namespace + '/' + method, args])
+          if (method === 'list') return { items: sessions }
+          if (method === 'projections') return { values: { permissions: { currentValue: preset } } }
+          if (namespace === 'commands') return { result: { kind: 'success', text: '' }, kind: 'success' }
+          return { accepted: true }
+        },
+        async stream({ signal }) {
+          return (async function* follow() {
+            yield { type: 'snapshot', records: [] }
+            for (const frame of frames) yield { type: 'event', event: frame }
+            if (frames.length === 0) await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('gone'))))
+          })()
+        },
+      },
+      connection: { createPeer: () => ({}) },
+      on: (name, handler) => { handlers.set(name, handler); return () => {} },
+      get: name => services[name],
+    },
+    logger: { info() {}, warn() {} },
+  })
+  return { host, calls, handlers }
+}
+
+test('a side question is asked with approvals refused, and its answer returned', async () => {
+  const end = { type: 'turn/end', data: { reason: { kind: 'completed' } } }
+  const says = text => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } })
+  const { host, calls } = asideHost({ frames: [says('Looking.'), says(''), says('A walrus.'), end] })
+  assert.equal(await host.askAside('side', 'what animal?'), 'A walrus.')
+  const prompt = calls.find(([name]) => name === 'session/prompt')[1].request
+  assert.match(prompt.content[0].text, /side question[^]*what animal\?$/)
+  assert.equal(calls.some(([name]) => name === 'session/cancel'), false)
+
+  const failed = asideHost({ frames: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { message: 'no key' } } } }] })
+  await assert.rejects(failed.host.askAside('side', 'q'), /failed/)
+
+  const slow = asideHost()
+  const waiting = slow.host.askAside('side', 'q', { timeoutMs: 60 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const approval = slow.handlers.get('approval/request')
+  assert.equal(await approval({ agent: { id: 'side' }, toolName: 'bash' }, async () => 'gui'), 'rejected')
+  assert.equal(await approval({ agent: { id: 'else' }, toolName: 'bash' }, async () => 'gui'), 'gui')
+  await assert.rejects(slow.handlers.get('user-questions/request')({ agent: { id: 'side' } }, async () => 'gui'), { code: 'ASK_CANCELLED' })
+  await assert.rejects(waiting, /took too long/)
+  assert.ok(slow.calls.some(([name]) => name === 'session/cancel'), 'an abandoned answer is stopped')
+})
+
+test('a side chat drops what its source had standing, and is never used unless read-only', async () => {
+  const appended = []
+  const agent = { inbox: { clear: () => appended.push('inbox') }, session: { append: (type, data) => appended.push([type, data.operation ?? data.active ?? data.title]) } }
+  const projections = { plan: { active: true }, goal: { goal: { id: 'g', revision: 2 }, updatedAt: 1 } }
+  const sessionController = {
+    async forkSession(sessionId, planner) {
+      const plan = await planner({ header: { id: sessionId } })
+      assert.deepEqual([plan.cut, plan.meta], [{ kind: 'latest-started' }, { origin: 'side', parentSession: 'chat' }])
+      plan.beforePresetMount({}, agent)
+      await plan.afterPresetMount({ sessionProjections: { getProjections: () => ({ values: projections }) } }, agent)
+      await assert.rejects(async () => planner({ header: { origin: 'subagent' } }), /cannot be asked/)
+      return { sessionId: 'side' }
+    },
+  }
+  const open = preset => asideHost({ services: { sessionController }, preset }).host.openAside('chat')
+  assert.equal(await open('read-only'), 'side')
+  assert.deepEqual(appended, ['inbox', ['session/title', 'Side question'], ['plan/mode', false], ['goal/change', 'clear']])
+  await assert.rejects(open('danger-full-access'), /still reports danger-full-access/)
+  await assert.rejects(asideHost().host.openAside('chat'), { code: 'unsupported' })
+})
+
+test('working subagents are those DSH lists under the chat that run now', async () => {
+  const sessions = [
+    { sessionId: 'chat', running: true },
+    { sessionId: 'w1', parentSessionId: 'chat', origin: 'subagent', running: true },
+    { sessionId: 'w2', parentSessionId: 'w1', origin: 'subagent', running: true },
+    { sessionId: 'idle', parentSessionId: 'chat', origin: 'subagent', running: false },
+    { sessionId: 'aside', parentSessionId: 'chat', origin: 'side', running: false },
+  ]
+  const child = (id, parentId, depth) => ({ kind: 'child', id, parentId, depth, mode: 'continuable', label: id })
+  const services = {
+    subagents: { listDescendants: async () => [child('w1', 'chat', 1), child('w2', 'w1', 2), child('idle', 'chat', 1), { kind: 'diagnostic', id: 'bad' }] },
+    sessions: { get: id => ({ header: { createdAt: id === 'w1' ? 5 : 6 } }) },
+  }
+  const { host, handlers } = asideHost({ sessions, services })
+  assert.deepEqual((await host.runningSubagents('chat')).map(row => [row.id, row.parentId, row.depth, row.createdAt]), [['w1', 'chat', 1, 5], ['w2', 'w1', 2, 6]])
+  assert.deepEqual([...await host.subagentCounts()], [['chat', 2]])
+  assert.deepEqual((await host.listSessions()).map(row => row.sessionId), ['chat'])
+  const heard = []
+  host.onSubagent((...args) => heard.push(args))
+  const status = (origin, value) => handlers.get('agent/status')({ status: value, agent: { session: { header: { origin, parentSession: 'chat' } } } })
+  status('subagent', 'running'); status(undefined, 'running'); status('subagent', 'idle')
+  assert.deepEqual(heard, [[true, 'chat'], [false, 'chat']])
+})

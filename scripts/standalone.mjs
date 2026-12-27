@@ -14,6 +14,7 @@
  * @module dsh-hermes-facade/scripts/standalone
  */
 
+import { randomUUID } from 'node:crypto'
 import { createFacadeServer } from '../src/server.mjs'
 import { createGatewayServer } from '../src/hermes/server.mjs'
 import { resolveConfig } from '../src/config.mjs'
@@ -577,6 +578,19 @@ export function createMockHost({ cwd = process.cwd() } = {}) {
       }
       return { ok: true }
     },
+    /** Subagents working under a chat, set by tests: id -> rows. */
+    workers: new Map(),
+    async runningSubagents(sessionId) { return this.workers.get(sessionId) ?? [] },
+    async subagentCounts() { return new Map([...this.workers].map(([id, rows]) => [id, rows.length])) },
+    async subagentTail() { return 'counting' },
+    async interruptSubagent() {},
+    async steerSubagent() {},
+    onSubagent(listener) { this.subagentListener = listener; return () => { this.subagentListener = undefined } },
+    async openAside(sessionId) {
+      if (!sessions.has(sessionId)) throw new Error('no such session')
+      return 'aside-' + randomUUID()
+    },
+    async askAside(_asideId, question) { return 'Mock answer to: ' + question },
     async deleteSession(sessionId) {
       const record = sessions.get(sessionId)
       if (record === undefined) throw new Error("cannot delete session '" + sessionId + "': no such session")
