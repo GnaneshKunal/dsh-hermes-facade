@@ -16,6 +16,7 @@ import { createServer } from 'node:http'
 import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, join, resolve, sep } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { gzipSync } from 'node:zlib'
 
 import { DEFAULT_INTERACTION_TIMEOUT_MS, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE } from '../config.mjs'
@@ -205,6 +206,34 @@ function sendCompressed(req, res, body) {
     'content-length': bytes.length,
   })
   res.end(bytes)
+}
+
+/**
+ * Send an open file stream, with backpressure.
+ *
+ * The stream is destroyed (and its file closed) when the client disconnects,
+ * which a video player does on every seek, so that is not reported. A file that
+ * ends before the promised length drops the connection: ending the response
+ * normally would leave the client waiting for the missing bytes.
+ * @param {import('node:http').ServerResponse} res response.
+ * @param {{status: number, headers: object, stream: import('node:stream').Readable}} reply file reply.
+ * @returns {Promise<void>} resolves when the response is over.
+ */
+async function sendStream(res, reply) {
+  try {
+    res.writeHead(reply.status, reply.headers)
+    await pipeline(reply.stream, async function* (source) {
+      let left = reply.headers['content-length']
+      for await (const chunk of source) {
+        left -= chunk.length
+        yield chunk
+      }
+      if (left !== 0) throw new Error('file changed while it was sent')
+    }, res)
+  } catch {
+    reply.stream.destroy()
+    res.destroy()
+  }
 }
 
 /**
@@ -570,6 +599,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     externalBusy: id => foreign?.isActive(id) === true,
     aliasesOf,
     interactionTimeoutMs: config.interactionTimeoutMs,
+    loadableImage,
     logger,
   })
   // A prompt sent from the DSH web UI, the CLI or another phone runs on the
@@ -581,6 +611,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       runner,
       sessions,
       infoOf: backendId => infoPayload(backend, backendId, host, fast),
+      loadableImage,
       logger,
     })
     : undefined
@@ -656,6 +687,23 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       join(homedir(), '.gnupg'),
     ],
   })
+
+  /**
+   * A tool row's image path when `/api/fs/download` would serve it, so the app
+   * never draws an image it cannot load.
+   * @param {string} path absolute path.
+   * @param {Promise<string[]>} [roots] directories a client may read.
+   * @returns {Promise<string|undefined>} the path, or undefined when it is missing or fenced off.
+   */
+  async function loadableImage(path, roots = fileRoots()) {
+    try {
+      const verdict = await fence.check(path, await roots)
+      return verdict.ok === true ? path : undefined
+    } catch {
+      // A turn must not end because its picture could not be checked.
+      return undefined
+    }
+  }
 
   /**
    * A session's working folder, for resolving a relative MEDIA path before the
@@ -930,6 +978,22 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
     // call id the assistant row declared.
     const persistedCalls = Array.isArray(reply.json?.session?.tool_calls) ? reply.json.session.tool_calls : []
     const persistedIndex = new Map(persistedCalls.map((entry, index) => [String(entry?.tid ?? ''), index]))
+    let imageRoots
+    /**
+     * A tool row's content. The client decodes no `image_path` on a stored row;
+     * it looks for one inside a JSON result (ToolCallImage.swift), and still
+     * shows `result` as the row's text (ToolCallDisplayFormatter.swift).
+     * @param {string} text result text.
+     * @param {string|undefined} image image path.
+     * @returns {Promise<string>} content.
+     */
+    const toolContent = async (text, image) => {
+      if (image === undefined) return text
+      imageRoots ??= fileRoots()
+      const path = await loadableImage(image, imageRoots)
+      // Without any text the client would print the envelope's keys instead.
+      return path === undefined ? text : JSON.stringify({ result: text.trim().length > 0 ? text : basename(path), image_path: path })
+    }
     // Build the complete display-row list first: real transcript rows plus one
     // tool row after each assistant call. Hermex pages by *display rows*, not
     // by real messages, so slicing real messages first and appending tools
@@ -955,7 +1019,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         }
         display.push({
           role: 'tool',
-          content: String(persisted?.snippet ?? ''),
+          content: await toolContent(String(persisted?.snippet ?? ''), persisted?.image_path),
           id: rowId,
           row_id: rowId,
           timestamp: message.timestamp,
@@ -987,6 +1051,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
           const entry = live.get(callId) ?? { name: '', content: '', isError: false }
           entry.content = String(payload.result ?? '')
           entry.isError = payload.is_error === true
+          entry.image = payload.image_path
           live.set(callId, entry)
         }
       }
@@ -998,7 +1063,7 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
         }
         display.push({
           role: 'tool',
-          content: entry.content,
+          content: await toolContent(entry.content, entry.image),
           id: rowId + 4_000_000,
           row_id: rowId + 4_000_000,
           timestamp: 0,
@@ -1539,22 +1604,13 @@ export function createGatewayServer({ config, facadeUrl, facadeAuth, host, conve
       sendJson(res, reply.status, reply.body)
       return
     }
-    if (method === 'GET' && path === '/api/fs/download') {
-      const reply = await files.download(url)
-      if (reply.bytes === undefined) { sendJson(res, reply.status, reply.body); return }
-      res.writeHead(reply.status, reply.headers)
-      res.end(reply.bytes)
-      return
-    }
-    // Hermex's transcript media and Quick Look fetch these two paths directly
-    // (a Markdown image's absolute path becomes /api/media; Quick Look uses
-    // /api/file/raw). The façade has both, but the Hermes listener did not
-    // proxy them, so an image rendered in a live reply disappeared after the
-    // app resolved it through the second port. Reuse the same fenced download
-    // path as the Files browser.
-    if (method === 'GET' && (path === '/api/media' || path === '/api/file/raw')) {
-      const reply = await files.download(url)
-      if (reply.bytes === undefined) { sendJson(res, reply.status, reply.body); return }
+    // Hermex's transcript media and Quick Look fetch /api/media (a Markdown
+    // image's absolute path) and /api/file/raw directly. The façade has both;
+    // here they are the same fenced download as the Files browser's.
+    if (method === 'GET' && ['/api/fs/download', '/api/media', '/api/file/raw'].includes(path)) {
+      const reply = await files.download(url, req.headers)
+      if (reply.stream !== undefined) { await sendStream(res, reply); return }
+      if (reply.bytes === undefined) { sendJson(res, reply.status, reply.body, reply.headers); return }
       res.writeHead(reply.status, reply.headers)
       res.end(reply.bytes)
       return

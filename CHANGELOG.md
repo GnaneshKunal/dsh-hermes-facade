@@ -14,6 +14,15 @@ changes accumulate at the top. Format follows [Keep a Changelog](https://keepach
 - **What fills the context (Hermes listener).** Tapping the context ring in Hermex 2.6 shows the
   tokens of the system prompt, the tools and the conversation. DSH does not count single files,
   so none are listed.
+- **A tool row shows the image it read (Hermes listener).** Expanding a `read_image` call in
+  Hermex 2.6 shows the picture, live and after reopening the chat, including one read inside a
+  `run_code` program. Only files the app may download are offered. Screenshots and other images
+  DSH keeps only as attachments are not shown yet.
+- **Large videos play and save (Hermes listener).** `/api/fs/download`, `/api/media` and
+  `/api/file/raw` serve single byte ranges, which Hermex 2.6 uses to stream a video, and
+  stream files over 64 MiB from disk where they answered `413 File too large`. The folder and
+  credential-file checks are the same, and the opened file is checked again before a byte is
+  sent.
 
 ### Fixed
 
